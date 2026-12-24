@@ -21,6 +21,7 @@ use tt_domain::models::agent::{
 };
 use tt_domain::models::tool::ToolTurnContract;
 use tt_domain::text_metrics::TextMetrics;
+use tt_ports::generation_background::{GenerationProgressUpdate, GenerationTaskKind};
 
 const MAX_DRIFT_RECOVERY_ATTEMPTS: usize = 20;
 
@@ -77,6 +78,14 @@ impl AgentRuntimeService {
                         .await?;
                         self.transition_status(run_id, AgentRunStatus::CallingModel)
                             .await?;
+                        active_run.report_background_progress(&GenerationProgressUpdate {
+                            kind: Some(GenerationTaskKind::Agent),
+                            phase: Some("thinking".to_string()),
+                            step: u32::try_from(round).ok(),
+                            detail: Some(format!("第 {round} 轮")),
+                            title: Some(profile.display_name.clone()),
+                            ..Default::default()
+                        });
                     }
                     let mut session_tokens = match &prepared.session {
                         Some(session) => Some(

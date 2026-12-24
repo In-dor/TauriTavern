@@ -55,6 +55,37 @@ function isQuietRequest(payload) {
 }
 
 /**
+ * Resolves the active character/group display name and model name for Android live-update cards.
+ * Kept strictly read-only so upstream provider request payloads remain unmodified.
+ *
+ * @param {Record<string, unknown>} payload
+ * @returns {{ title: string; model: string }}
+ */
+function resolveGenerationMetadata(payload) {
+    let title = '';
+    try {
+        const stContext = /** @type {any} */ (globalThis)?.SillyTavern?.getContext?.();
+        if (stContext && typeof stContext === 'object') {
+            if (stContext.groupId && Array.isArray(stContext.groups)) {
+                const activeGroup = stContext.groups.find(
+                    (/** @type {any} */ group) => String(group?.id) === String(stContext.groupId),
+                );
+                title = String(activeGroup?.name || stContext.name2 || '').trim();
+            } else {
+                title = String(stContext.name2 || '').trim();
+            }
+        }
+    } catch {
+        // Ignore unavailable SillyTavern context during early startup or headless tests.
+    }
+
+    const rawModel = payload.model ?? payload.model_id ?? payload.chat_completion_source ?? '';
+    const model = typeof rawModel === 'string' ? rawModel.trim() : '';
+
+    return { title, model };
+}
+
+/**
  * @param {unknown} error
  * @returns {boolean}
  */
@@ -164,7 +195,8 @@ export function createGenerationSessions(context) {
     }) {
         const nonStreamForm = payload.stream ? undefined : nonStream;
         const quiet = isQuietRequest(payload);
-        const lifecycle = lifecycles.createLifecycle({ quiet, chunkText });
+        const metadata = quiet ? undefined : resolveGenerationMetadata(payload);
+        const lifecycle = lifecycles.createLifecycle({ quiet, chunkText, metadata });
         lifecycle.begin();
 
         try {

@@ -98,6 +98,18 @@ impl StreamSessionRegistry {
         session.close().await;
         true
     }
+
+    pub(super) async fn close_all(&self) -> usize {
+        let sessions: Vec<Arc<StreamSession>> = {
+            let mut active = self.active.write().await;
+            active.drain().map(|(_, session)| session).collect()
+        };
+        let count = sessions.len();
+        for session in sessions {
+            session.close().await;
+        }
+        count
+    }
 }
 
 struct StreamSession {

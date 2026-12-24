@@ -16,6 +16,7 @@ use crate::services::hashing::hex_lower;
 use tt_domain::ios_policy::{IosPolicyActivationReport, IosPolicyScope};
 use tt_domain::models::claude_model::supports_one_hour_prompt_cache;
 use tt_domain::models::settings::{PromptCacheTtl, TauriTavernSettings};
+use tt_ports::generation_background::{GenerationTaskKind, GenerationTaskMeta};
 use tt_ports::generation_stream::{GenerationCancelReceiver, GenerationStreamSender};
 use tt_ports::repositories::chat_completion_repository::{
     CHAT_COMPLETION_PROVIDER_STATE_FIELD, ChatCompletionApiConfig,
@@ -542,8 +543,18 @@ impl ChatCompletionService {
         dto: ChatCompletionGenerateRequestDto,
     ) -> Result<Value, ApplicationError> {
         let quiet = is_quiet(&dto.payload);
+        let meta = GenerationTaskMeta {
+            kind: GenerationTaskKind::Chat,
+            title: None,
+            model: dto
+                .get_string("model")
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string),
+            phase: Some("thinking".to_string()),
+        };
         self.generation_runtime
-            .run_request(request, quiet, None, async {
+            .run_request_with_meta(request, quiet, meta, None, async {
                 Ok(self.execute_generate(dto, None).await?.body)
             })
             .await
@@ -585,9 +596,19 @@ impl ChatCompletionService {
         dto: ChatCompletionGenerateRequestDto,
     ) -> Result<(), ApplicationError> {
         let quiet = is_quiet(&dto.payload);
+        let meta = GenerationTaskMeta {
+            kind: GenerationTaskKind::Chat,
+            title: None,
+            model: dto
+                .get_string("model")
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string),
+            phase: Some("thinking".to_string()),
+        };
         let service = self.clone();
         self.generation_runtime
-            .start_stream(stream_id, quiet, None, move |sender, cancel| async move {
+            .start_stream_with_meta(stream_id, quiet, meta, None, move |sender, cancel| async move {
                 service.generate_stream(dto, sender, cancel).await
             })
             .await

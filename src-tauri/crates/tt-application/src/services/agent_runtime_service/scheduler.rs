@@ -12,9 +12,11 @@ use super::continuation::InvocationFrame;
 use super::guidance::AgentGuidanceMailbox;
 use super::model_stream_projection::AgentRunLiveProjection;
 use crate::errors::ApplicationError;
+use crate::services::generation_runtime::GenerationBackgroundLease;
 use tt_domain::models::agent::{
     AgentDelegationContinuation, AgentRun, AgentRunTarget, AgentTaskRecord, AgentTaskStatus,
 };
+use tt_ports::generation_background::{GenerationBackgroundOutcome, GenerationProgressUpdate};
 
 pub(super) struct ActiveRunHandle {
     pub(super) target: AgentRunTarget,
@@ -28,6 +30,7 @@ pub(super) struct ActiveRunHandle {
     pub(super) live_projection: watch::Sender<AgentRunLiveProjection>,
     /// Events of this activation start after this seq; a resumed Run's journal keeps its earlier terminal event.
     pub(super) after_seq: u64,
+    background_lease: Mutex<Option<GenerationBackgroundLease>>,
 }
 
 impl ActiveRunHandle {
@@ -51,6 +54,40 @@ impl ActiveRunHandle {
             pending_checkpoint: tokio::sync::Mutex::new(None),
             live_projection,
             after_seq: 0,
+            background_lease: Mutex::new(None),
+        }
+    }
+
+    pub(super) fn set_background_lease(&self, lease: GenerationBackgroundLease) {
+        *self
+            .background_lease
+            .lock()
+            .expect("agent background lease mutex poisoned") = Some(lease);
+    }
+
+    pub(super) fn report_background_progress(&self, update: &GenerationProgressUpdate) {
+        if let Some(lease) = self
+            .background_lease
+            .lock()
+            .expect("agent background lease mutex poisoned")
+            .as_mut()
+        {
+            lease.report_update(update);
+        }
+    }
+
+    pub(super) fn complete_background_lease(
+        &self,
+        outcome: GenerationBackgroundOutcome,
+        notify_completion: bool,
+    ) {
+        let lease = self
+            .background_lease
+            .lock()
+            .expect("agent background lease mutex poisoned")
+            .take();
+        if let Some(lease) = lease {
+            lease.complete(outcome, notify_completion);
         }
     }
 

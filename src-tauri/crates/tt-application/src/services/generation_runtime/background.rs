@@ -2,33 +2,47 @@ use std::sync::Arc;
 
 use tt_ports::generation_background::{
     GenerationBackgroundOutcome, GenerationBackgroundRuntime, GenerationNotice,
+    GenerationProgressUpdate, GenerationTaskMeta,
 };
 
 const PROGRESS_REPORT_STEP_BYTES: u64 = 4 * 1024;
 
-pub(super) struct GenerationBackgroundLease {
+pub(crate) struct GenerationBackgroundLease {
     runtime: Option<Arc<dyn GenerationBackgroundRuntime>>,
     task_id: String,
     last_reported_units: u64,
 }
 
 impl GenerationBackgroundLease {
-    pub(super) fn start(
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn start(
         runtime: Option<&Arc<dyn GenerationBackgroundRuntime>>,
         task_id: &str,
         notice: GenerationNotice,
     ) -> Self {
-        let runtime = runtime.and_then(|runtime| match runtime.start(task_id, notice) {
-            Ok(true) => Some(runtime.clone()),
-            Ok(false) => None,
-            Err(error) => {
-                tracing::warn!(
-                    task_id,
-                    "Failed to protect AI generation in background: {error}"
-                );
-                None
-            }
-        });
+        Self::start_with_meta(runtime, task_id, notice, &GenerationTaskMeta::default())
+    }
+
+    pub(crate) fn start_with_meta(
+        runtime: Option<&Arc<dyn GenerationBackgroundRuntime>>,
+        task_id: &str,
+        notice: GenerationNotice,
+        meta: &GenerationTaskMeta,
+    ) -> Self {
+        let runtime =
+            runtime.and_then(
+                |runtime| match runtime.start_with_meta(task_id, notice, meta) {
+                    Ok(true) => Some(runtime.clone()),
+                    Ok(false) => None,
+                    Err(error) => {
+                        tracing::warn!(
+                            task_id,
+                            "Failed to protect AI generation in background: {error}"
+                        );
+                        None
+                    }
+                },
+            );
 
         Self {
             runtime,
@@ -37,7 +51,8 @@ impl GenerationBackgroundLease {
         }
     }
 
-    pub(super) fn report_progress(&mut self, completed_units: u64) {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn report_progress(&mut self, completed_units: u64) {
         let Some(runtime) = &self.runtime else {
             return;
         };
@@ -56,7 +71,22 @@ impl GenerationBackgroundLease {
         }
     }
 
-    pub(super) fn complete(
+    pub(crate) fn report_update(&mut self, update: &GenerationProgressUpdate) {
+        let Some(runtime) = &self.runtime else {
+            return;
+        };
+        if update.completed_units > self.last_reported_units {
+            self.last_reported_units = update.completed_units;
+        }
+        if let Err(error) = runtime.report_progress_update(&self.task_id, update) {
+            tracing::warn!(
+                task_id = self.task_id,
+                "Failed to report AI generation background progress update: {error}"
+            );
+        }
+    }
+
+    pub(crate) fn complete(
         mut self,
         outcome: GenerationBackgroundOutcome,
         notify_completion: bool,
@@ -89,6 +119,7 @@ mod tests {
     use std::sync::Mutex;
 
     use tt_domain::errors::DomainError;
+    use tt_ports::generation_background::GenerationTaskKind;
 
     use super::*;
 
@@ -106,11 +137,40 @@ mod tests {
             Ok(true)
         }
 
+        fn start_with_meta(
+            &self,
+            task_id: &str,
+            notice: GenerationNotice,
+            meta: &GenerationTaskMeta,
+        ) -> Result<bool, DomainError> {
+            if *meta == GenerationTaskMeta::default() {
+                return self.start(task_id, notice);
+            }
+            self.events.lock().unwrap().push(format!(
+                "start_meta:{task_id}:{notice:?}:{}:{:?}",
+                meta.kind.as_str(),
+                meta.phase
+            ));
+            Ok(true)
+        }
+
         fn report_progress(&self, task_id: &str, completed_units: u64) -> Result<(), DomainError> {
             self.events
                 .lock()
                 .unwrap()
                 .push(format!("progress:{task_id}:{completed_units}"));
+            Ok(())
+        }
+
+        fn report_progress_update(
+            &self,
+            task_id: &str,
+            update: &GenerationProgressUpdate,
+        ) -> Result<(), DomainError> {
+            self.events.lock().unwrap().push(format!(
+                "update:{task_id}:{:?}:{:?}:{:?}",
+                update.phase, update.output_tokens, update.step
+            ));
             Ok(())
         }
 
@@ -153,6 +213,45 @@ mod tests {
                 "progress:request-1:4097",
                 "progress:request-1:8193",
                 "finish:request-1:Succeeded:true",
+            ]
+        );
+    }
+
+    #[test]
+    fn lease_forwards_metadata_and_structured_updates() {
+        let recording = Arc::new(RecordingRuntime::default());
+        let runtime: Arc<dyn GenerationBackgroundRuntime> = recording.clone();
+        let meta = GenerationTaskMeta {
+            kind: GenerationTaskKind::Agent,
+            title: Some("Writer".to_string()),
+            model: None,
+            phase: Some("thinking".to_string()),
+        };
+        let mut lease = GenerationBackgroundLease::start_with_meta(
+            Some(&runtime),
+            "run-1",
+            GenerationNotice::Standard,
+            &meta,
+        );
+
+        lease.report_update(&GenerationProgressUpdate {
+            completed_units: 128,
+            kind: Some(GenerationTaskKind::Agent),
+            phase: Some("tool".to_string()),
+            output_tokens: None,
+            step: Some(2),
+            total_steps: None,
+            detail: Some("workspace.read_file".to_string()),
+            title: Some("Writer".to_string()),
+        });
+        lease.complete(GenerationBackgroundOutcome::Succeeded, true);
+
+        assert_eq!(
+            *recording.events.lock().unwrap(),
+            [
+                "start_meta:run-1:Standard:agent:Some(\"thinking\")",
+                "update:run-1:Some(\"tool\"):None:Some(2)",
+                "finish:run-1:Succeeded:true",
             ]
         );
     }

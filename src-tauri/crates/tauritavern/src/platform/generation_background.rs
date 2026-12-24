@@ -34,17 +34,62 @@ pub(crate) fn runtime(_app_handle: &AppHandle) -> Option<Arc<dyn GenerationBackg
 
 #[cfg(target_os = "android")]
 mod android {
-    use std::sync::Arc;
+    use std::sync::{Arc, LazyLock, Mutex};
 
+    use jni::JNIEnv;
+    use jni::objects::{JClass, JString};
+    use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean};
     use serde::Serialize;
     use tauri::plugin::{Builder, PluginHandle, TauriPlugin};
     use tauri::{Manager, Runtime};
     use tt_domain::errors::DomainError;
     use tt_ports::generation_background::{
         GenerationBackgroundOutcome, GenerationBackgroundRuntime, GenerationNotice,
+        GenerationProgressUpdate, GenerationTaskKind, GenerationTaskMeta,
     };
 
     const PLUGIN_IDENTIFIER: &str = "com.tauritavern.client";
+
+    pub(crate) type CancelCallback = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+    static CANCEL_CALLBACK: LazyLock<Mutex<Option<CancelCallback>>> =
+        LazyLock::new(Default::default);
+
+    pub(crate) fn register_cancel_callback(callback: CancelCallback) {
+        *CANCEL_CALLBACK
+            .lock()
+            .expect("Android generation cancel callback lock poisoned") = Some(callback);
+    }
+
+    pub(super) fn handle_jni_cancel_task(
+        mut env: JNIEnv,
+        _class: JClass,
+        task_id: JString,
+    ) -> jboolean {
+        let task_id = match env.get_string(&task_id) {
+            Ok(value) => String::from(value),
+            Err(error) => {
+                tracing::warn!("Failed to read taskId in JNI cancelTask: {error}");
+                return JNI_FALSE;
+            }
+        };
+        let callback = CANCEL_CALLBACK
+            .lock()
+            .expect("Android generation cancel callback lock poisoned")
+            .clone();
+        let Some(callback) = callback else {
+            tracing::warn!(
+                task_id,
+                "Android generation cancel requested before backend initialized"
+            );
+            return JNI_FALSE;
+        };
+        if callback(task_id.trim()) {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    }
 
     pub(crate) fn plugin<R: Runtime>() -> TauriPlugin<R> {
         Builder::new("generation-background")
@@ -76,6 +121,30 @@ mod android {
     #[serde(rename_all = "camelCase")]
     struct StartArgs<'a> {
         task_id: &'a str,
+        kind: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        model: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        phase: Option<&'a str>,
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ProgressArgs<'a> {
+        task_id: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        kind: Option<&'static str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        phase: Option<&'a str>,
+        output_tokens: i64,
+        step: i32,
+        total_steps: i32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        detail: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<&'a str>,
     }
 
     #[derive(Serialize)]
@@ -93,17 +162,70 @@ mod android {
         }
 
         fn start(&self, task_id: &str, notice: GenerationNotice) -> Result<bool, DomainError> {
+            self.start_with_meta(task_id, notice, &GenerationTaskMeta::default())
+        }
+
+        fn start_with_meta(
+            &self,
+            task_id: &str,
+            notice: GenerationNotice,
+            meta: &GenerationTaskMeta,
+        ) -> Result<bool, DomainError> {
             if notice == GenerationNotice::Off {
                 return Ok(false);
             }
             self.handle
-                .run_mobile_plugin::<()>("start", StartArgs { task_id })
+                .run_mobile_plugin::<()>(
+                    "start",
+                    StartArgs {
+                        task_id,
+                        kind: meta.kind.as_str(),
+                        title: meta.title.as_deref(),
+                        model: meta.model.as_deref(),
+                        phase: meta.phase.as_deref(),
+                    },
+                )
                 .map_err(|error| {
                     DomainError::InternalError(format!(
                         "Failed to start Android generation foreground service: {error}"
                     ))
                 })?;
             Ok(true)
+        }
+
+        fn report_progress_update(
+            &self,
+            task_id: &str,
+            update: &GenerationProgressUpdate,
+        ) -> Result<(), DomainError> {
+            self.handle
+                .run_mobile_plugin::<()>(
+                    "progress",
+                    ProgressArgs {
+                        task_id,
+                        kind: update.kind.map(GenerationTaskKind::as_str),
+                        phase: update.phase.as_deref(),
+                        output_tokens: update
+                            .output_tokens
+                            .map(|value| value.min(i64::MAX as u64) as i64)
+                            .unwrap_or(-1),
+                        step: update
+                            .step
+                            .map(|value| value.min(i32::MAX as u32) as i32)
+                            .unwrap_or(-1),
+                        total_steps: update
+                            .total_steps
+                            .map(|value| value.min(i32::MAX as u32) as i32)
+                            .unwrap_or(-1),
+                        detail: update.detail.as_deref(),
+                        title: update.title.as_deref(),
+                    },
+                )
+                .map_err(|error| {
+                    DomainError::InternalError(format!(
+                        "Failed to update Android generation foreground service progress: {error}"
+                    ))
+                })
         }
 
         fn finish(
@@ -141,7 +263,17 @@ mod android {
 #[cfg(target_os = "android")]
 use android::AndroidGenerationBackgroundRuntime;
 #[cfg(target_os = "android")]
-pub(crate) use android::plugin;
+pub(crate) use android::{plugin, register_cancel_callback};
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_tauritavern_client_AiGenerationNativeBridge_cancelTask(
+    env: jni::JNIEnv,
+    class: jni::objects::JClass,
+    task_id: jni::objects::JString,
+) -> jni::sys::jboolean {
+    android::handle_jni_cancel_task(env, class, task_id)
+}
 
 #[cfg(target_os = "ios")]
 mod ios {

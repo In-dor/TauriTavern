@@ -36,24 +36,71 @@ class SpeechUtteranceArgs {
 @TauriPlugin
 class SpeechSynthesisPlugin(private val activity: Activity) : Plugin(activity) {
   private val main = Handler(Looper.getMainLooper())
+  private val appContext = activity.applicationContext
   private var engine: TextToSpeech? = null
   private var ready = false
   private var events: Channel? = null
   private val initializations = mutableListOf<Invoke>()
+  private val utterancePreviews = mutableMapOf<String, String>()
+  private var activeUtteranceId: String? = null
+  private var lastVoiceLabel: String? = null
+
+  private fun registerMediaStopper() {
+    TtsMediaControlBus.registerSystemTtsStopper {
+      main.post { stopFromMediaControl() }
+    }
+  }
+
+  private fun stopFromMediaControl() {
+    utterancePreviews.clear()
+    activeUtteranceId = null
+    runCatching { engine?.stop() }
+    TtsMediaForegroundService.stop(appContext)
+  }
+
+  private fun onUtteranceStarted(id: String) {
+    activeUtteranceId = id
+    val preview = utterancePreviews[id].orEmpty()
+    val artist = lastVoiceLabel.orEmpty()
+    TtsMediaControlBus.currentCanPause = false
+    TtsMediaForegroundService.update(
+      context = appContext,
+      isPlaying = true,
+      title = preview,
+      artist = artist,
+      positionMs = 0L,
+      durationMs = -1L,
+      canPause = false,
+    )
+  }
+
+  private fun onUtteranceEnded(id: String) {
+    utterancePreviews.remove(id)
+    if (activeUtteranceId == id) {
+      activeUtteranceId = null
+    }
+    if (utterancePreviews.isEmpty()) {
+      TtsMediaForegroundService.stop(appContext)
+    }
+  }
 
   @Command
   fun initialize(invoke: Invoke) {
     main.post {
       try {
+        registerMediaStopper()
         events = invoke.parseArgs(SpeechInitializeArgs::class.java).events
         if (ready) {
           // A new document replaces the previous document's speech connection.
+          utterancePreviews.clear()
+          activeUtteranceId = null
           engine!!.stop()
+          TtsMediaForegroundService.stop(appContext)
           invoke.resolve(voiceList())
         } else {
           initializations.add(invoke)
           if (engine == null) {
-            engine = TextToSpeech(activity.applicationContext) { status ->
+            engine = TextToSpeech(appContext) { status ->
               // OnInit may run before the constructor returns.
               main.post { finishInitialization(status) }
             }
@@ -74,18 +121,37 @@ class SpeechSynthesisPlugin(private val activity: Activity) : Plugin(activity) {
     }
     try {
       engine!!.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-        override fun onStart(id: String) = emit(id, "start")
-        override fun onDone(id: String) = emit(id, "end")
-        override fun onError(id: String) = emit(id, "error", "synthesis-failed")
-        override fun onError(id: String, code: Int) = emit(id, "error", when (code) {
-          TextToSpeech.ERROR_NETWORK, TextToSpeech.ERROR_NETWORK_TIMEOUT -> "network"
-          TextToSpeech.ERROR_NOT_INSTALLED_YET -> "voice-unavailable"
-          TextToSpeech.ERROR_INVALID_REQUEST -> "invalid-argument"
-          TextToSpeech.ERROR_OUTPUT -> "audio-hardware"
-          else -> "synthesis-failed"
-        })
-        override fun onStop(id: String, interrupted: Boolean) =
+        override fun onStart(id: String) {
+          main.post { onUtteranceStarted(id) }
+          emit(id, "start")
+        }
+
+        override fun onDone(id: String) {
+          main.post { onUtteranceEnded(id) }
+          emit(id, "end")
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun onError(id: String) {
+          main.post { onUtteranceEnded(id) }
+          emit(id, "error", "synthesis-failed")
+        }
+
+        override fun onError(id: String, code: Int) {
+          main.post { onUtteranceEnded(id) }
+          emit(id, "error", when (code) {
+            TextToSpeech.ERROR_NETWORK, TextToSpeech.ERROR_NETWORK_TIMEOUT -> "network"
+            TextToSpeech.ERROR_NOT_INSTALLED_YET -> "voice-unavailable"
+            TextToSpeech.ERROR_INVALID_REQUEST -> "invalid-argument"
+            TextToSpeech.ERROR_OUTPUT -> "audio-hardware"
+            else -> "synthesis-failed"
+          })
+        }
+
+        override fun onStop(id: String, interrupted: Boolean) {
+          main.post { onUtteranceEnded(id) }
           emit(id, "error", if (interrupted) "interrupted" else "canceled")
+        }
       })
       val voices = voiceList()
       ready = true
@@ -97,9 +163,12 @@ class SpeechSynthesisPlugin(private val activity: Activity) : Plugin(activity) {
   }
 
   private fun failInitialization(message: String) {
+    utterancePreviews.clear()
+    activeUtteranceId = null
     engine?.shutdown()
     engine = null
     ready = false
+    TtsMediaForegroundService.stop(appContext)
     initializations.forEach { it.reject(message, "synthesis-unavailable") }
     initializations.clear()
   }
@@ -122,6 +191,7 @@ class SpeechSynthesisPlugin(private val activity: Activity) : Plugin(activity) {
   fun speak(invoke: Invoke) {
     main.post {
       try {
+        registerMediaStopper()
         val args = invoke.parseArgs(SpeechUtteranceArgs::class.java)
         val tts = engine
         if (!ready || tts == null) {
@@ -143,12 +213,14 @@ class SpeechSynthesisPlugin(private val activity: Activity) : Plugin(activity) {
             invoke.reject("The requested system voice is unavailable", "voice-unavailable")
             return@post
           }
+          lastVoiceLabel = voice.name
         } else {
           val locale = if (args.lang.isEmpty()) Locale.getDefault() else Locale.forLanguageTag(args.lang)
           if (tts.setLanguage(locale) < TextToSpeech.LANG_AVAILABLE) {
             invoke.reject("No installed system voice supports ${locale.toLanguageTag()}", "language-unavailable")
             return@post
           }
+          lastVoiceLabel = locale.displayName
         }
         // Web Speech allows zero pitch; Android accepts positive hundredths only.
         if (tts.setSpeechRate(args.rate) != TextToSpeech.SUCCESS ||
@@ -156,8 +228,11 @@ class SpeechSynthesisPlugin(private val activity: Activity) : Plugin(activity) {
           invoke.reject("The TTS engine rejected the speech parameters", "invalid-argument")
           return@post
         }
+        val preview = args.text.replace(Regex("\\s+"), " ").trim().take(48)
+        utterancePreviews[args.id] = preview
         val params = Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, args.volume) }
         if (tts.speak(args.text, TextToSpeech.QUEUE_ADD, params, args.id) != TextToSpeech.SUCCESS) {
+          utterancePreviews.remove(args.id)
           invoke.reject("The TTS engine rejected the utterance", "synthesis-failed")
         } else {
           invoke.resolve()
@@ -172,7 +247,11 @@ class SpeechSynthesisPlugin(private val activity: Activity) : Plugin(activity) {
   fun cancel(invoke: Invoke) {
     main.post {
       try {
-        if (engine?.stop() == TextToSpeech.ERROR) invoke.reject("Failed to stop system TTS")
+        utterancePreviews.clear()
+        activeUtteranceId = null
+        val result = engine?.stop()
+        TtsMediaForegroundService.stop(appContext)
+        if (result == TextToSpeech.ERROR) invoke.reject("Failed to stop system TTS")
         else invoke.resolve()
       } catch (error: Exception) {
         invoke.reject(error.message)
@@ -189,6 +268,9 @@ class SpeechSynthesisPlugin(private val activity: Activity) : Plugin(activity) {
   }
 
   override fun onDestroy(activity: AppCompatActivity) {
+    TtsMediaControlBus.registerSystemTtsStopper(null)
+    utterancePreviews.clear()
+    activeUtteranceId = null
     engine?.stop()
     failInitialization("System TTS was closed")
     events = null

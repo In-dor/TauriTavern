@@ -12,32 +12,154 @@ import androidx.core.content.ContextCompat
 class AndroidAiGenerationNotifier(
   private val context: Context,
 ) {
-  fun onGenerationStart(taskId: String) {
-    ContextCompat.startForegroundService(
-      context,
-      Intent(context, AiGenerationForegroundService::class.java).apply {
+  private val appContext: Context = context.applicationContext
+
+  fun onGenerationStart(
+    taskId: String,
+    kind: String = AiGenerationForegroundService.KIND_CHAT,
+    title: String? = null,
+    model: String? = null,
+    phase: String? = null,
+  ) {
+    val normalizedKind = normalizeKind(kind)
+    val (resolvedTitle, resolvedModel) = resolveMetadataForStart(normalizedKind, title, model)
+
+    val intent =
+      Intent(appContext, AiGenerationForegroundService::class.java).apply {
         action = AiGenerationForegroundService.ACTION_GENERATION_START
         putExtra(AiGenerationForegroundService.EXTRA_TASK_ID, taskId)
-      },
-    )
+        putExtra(AiGenerationForegroundService.EXTRA_KIND, normalizedKind)
+        if (!resolvedTitle.isNullOrBlank()) {
+          putExtra(AiGenerationForegroundService.EXTRA_TITLE, resolvedTitle)
+        }
+        if (!resolvedModel.isNullOrBlank()) {
+          putExtra(AiGenerationForegroundService.EXTRA_MODEL, resolvedModel)
+        }
+        if (!phase.isNullOrBlank()) {
+          putExtra(AiGenerationForegroundService.EXTRA_PHASE, phase)
+        }
+      }
+
+    try {
+      ContextCompat.startForegroundService(appContext, intent)
+    } catch (error: Throwable) {
+      Log.w(LOG_TAG, "Background FGS start rejected, posting direct promoted fallback", error)
+      AiGenerationForegroundService.handleFallbackStart(
+        context = appContext,
+        taskId = taskId,
+        kind = normalizedKind,
+        title = resolvedTitle,
+        model = resolvedModel,
+        phase = phase,
+      )
+    }
   }
 
   fun acknowledgeCompletionNotification() {
     val notificationManager =
-      context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    notificationManager.cancel(AiGenerationForegroundService.COMPLETION_NOTIFICATION_ID)
+      appContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+    notificationManager?.cancel(AiGenerationForegroundService.COMPLETION_NOTIFICATION_ID)
+    AiGenerationForegroundService.dismissCompletionHoldIfIdle(appContext)
   }
 
   fun onGenerationProgress(outputTokens: Long) {
+    val intent =
+      Intent(appContext, AiGenerationForegroundService::class.java).apply {
+        action = AiGenerationForegroundService.ACTION_GENERATION_PROGRESS
+        putExtra(AiGenerationForegroundService.EXTRA_OUTPUT_TOKENS, outputTokens)
+      }
     try {
-      context.startService(
-        Intent(context, AiGenerationForegroundService::class.java).apply {
-          action = AiGenerationForegroundService.ACTION_GENERATION_PROGRESS
-          putExtra(AiGenerationForegroundService.EXTRA_OUTPUT_TOKENS, outputTokens)
-        },
-      )
+      appContext.startService(intent)
     } catch (error: IllegalStateException) {
-      Log.d(LOG_TAG, "Ignoring a background progress update after the service stopped", error)
+      Log.d(LOG_TAG, "Progress startService rejected; updating fallback if active", error)
+      AiGenerationForegroundService.handleFallbackProgress(
+        context = appContext,
+        taskId = null,
+        kind = null,
+        phase = null,
+        outputTokens = outputTokens,
+        step = -1,
+        totalSteps = -1,
+        detail = null,
+        title = null,
+      )
+    }
+  }
+
+  fun onGenerationProgressUpdate(
+    taskId: String,
+    kind: String? = null,
+    phase: String? = null,
+    outputTokens: Long = -1L,
+    step: Int = -1,
+    totalSteps: Int = -1,
+    detail: String? = null,
+    title: String? = null,
+  ) {
+    val intent =
+      Intent(appContext, AiGenerationForegroundService::class.java).apply {
+        action = AiGenerationForegroundService.ACTION_GENERATION_PROGRESS
+        putExtra(AiGenerationForegroundService.EXTRA_TASK_ID, taskId)
+        if (!kind.isNullOrBlank()) {
+          putExtra(AiGenerationForegroundService.EXTRA_KIND, normalizeKind(kind))
+        }
+        if (!phase.isNullOrBlank()) {
+          putExtra(AiGenerationForegroundService.EXTRA_PHASE, phase)
+        }
+        putExtra(AiGenerationForegroundService.EXTRA_OUTPUT_TOKENS, outputTokens)
+        putExtra(AiGenerationForegroundService.EXTRA_STEP, step)
+        putExtra(AiGenerationForegroundService.EXTRA_TOTAL_STEPS, totalSteps)
+        if (!detail.isNullOrBlank()) {
+          putExtra(AiGenerationForegroundService.EXTRA_DETAIL, detail)
+        }
+        if (!title.isNullOrBlank()) {
+          putExtra(AiGenerationForegroundService.EXTRA_TITLE, title)
+        }
+      }
+    try {
+      appContext.startService(intent)
+    } catch (error: IllegalStateException) {
+      Log.d(LOG_TAG, "Rich progress startService rejected; updating fallback if active", error)
+      AiGenerationForegroundService.handleFallbackProgress(
+        context = appContext,
+        taskId = taskId,
+        kind = kind?.let(::normalizeKind),
+        phase = phase,
+        outputTokens = outputTokens,
+        step = step,
+        totalSteps = totalSteps,
+        detail = detail,
+        title = title,
+      )
+    }
+  }
+
+  fun setGenerationMetadata(title: String?, model: String?) {
+    val cleanTitle = title?.trim()?.takeIf { it.isNotEmpty() }
+    val cleanModel = model?.trim()?.takeIf { it.isNotEmpty() }
+    pendingMetaTitle = cleanTitle
+    pendingMetaModel = cleanModel
+    pendingMetaAtMs = System.currentTimeMillis()
+
+    if (!AiGenerationForegroundService.hasActiveOrFallbackTasks()) {
+      return
+    }
+
+    val intent =
+      Intent(appContext, AiGenerationForegroundService::class.java).apply {
+        action = AiGenerationForegroundService.ACTION_GENERATION_METADATA
+        if (cleanTitle != null) {
+          putExtra(AiGenerationForegroundService.EXTRA_TITLE, cleanTitle)
+        }
+        if (cleanModel != null) {
+          putExtra(AiGenerationForegroundService.EXTRA_MODEL, cleanModel)
+        }
+      }
+    try {
+      appContext.startService(intent)
+    } catch (error: IllegalStateException) {
+      Log.d(LOG_TAG, "Metadata startService rejected; applying to fallback if active", error)
+      AiGenerationForegroundService.handleFallbackMetadata(appContext, cleanTitle, cleanModel)
     }
   }
 
@@ -47,8 +169,8 @@ class AndroidAiGenerationNotifier(
     statusCode: Int,
     notifyCompletion: Boolean,
   ) {
-    context.startService(
-      Intent(context, AiGenerationForegroundService::class.java).apply {
+    val intent =
+      Intent(appContext, AiGenerationForegroundService::class.java).apply {
         action = AiGenerationForegroundService.ACTION_GENERATION_FINISH
         putExtra(AiGenerationForegroundService.EXTRA_TASK_ID, taskId)
         putExtra(AiGenerationForegroundService.EXTRA_OUTCOME, outcome)
@@ -57,12 +179,64 @@ class AndroidAiGenerationNotifier(
           AiGenerationForegroundService.EXTRA_SHOW_COMPLETION_NOTIFICATION,
           notifyCompletion,
         )
-      },
-    )
+      }
+    try {
+      appContext.startService(intent)
+    } catch (error: Throwable) {
+      Log.w(LOG_TAG, "Finish startService rejected; handling completion fallback directly", error)
+      AiGenerationForegroundService.handleFallbackFinish(
+        context = appContext,
+        taskId = taskId,
+        outcome = outcome,
+        statusCode = statusCode,
+        showCompletionNotification = notifyCompletion,
+      )
+    }
+  }
+
+  fun dismissActive(taskId: String) {
+    AiGenerationForegroundService.dismissActiveOrFallback(appContext, taskId)
+  }
+
+  private fun resolveMetadataForStart(
+    kind: String,
+    title: String?,
+    model: String?,
+  ): Pair<String?, String?> {
+    val cleanTitle = title?.trim()?.takeIf { it.isNotEmpty() }
+    val cleanModel = model?.trim()?.takeIf { it.isNotEmpty() }
+    if (kind == AiGenerationForegroundService.KIND_AGENT || kind == AiGenerationForegroundService.KIND_IMAGE) {
+      return cleanTitle to cleanModel
+    }
+    val fresh = System.currentTimeMillis() - pendingMetaAtMs <= METADATA_TTL_MS
+    val resolvedTitle = cleanTitle ?: if (fresh) pendingMetaTitle else null
+    val resolvedModel = cleanModel ?: if (fresh) pendingMetaModel else null
+    return resolvedTitle to resolvedModel
+  }
+
+  private fun normalizeKind(raw: String): String {
+    return when (raw.trim().lowercase()) {
+      AiGenerationForegroundService.KIND_AGENT -> AiGenerationForegroundService.KIND_AGENT
+      AiGenerationForegroundService.KIND_IMAGE -> AiGenerationForegroundService.KIND_IMAGE
+      AiGenerationForegroundService.KIND_TEXT -> AiGenerationForegroundService.KIND_TEXT
+      AiGenerationForegroundService.KIND_HORDE -> AiGenerationForegroundService.KIND_HORDE
+      else -> AiGenerationForegroundService.KIND_CHAT
+    }
   }
 
   companion object {
     private const val LOG_TAG = "TauriTavernAI"
+    private const val METADATA_TTL_MS = 15_000L
+
+    @Volatile
+    private var pendingMetaTitle: String? = null
+
+    @Volatile
+    private var pendingMetaModel: String? = null
+
+    @Volatile
+    private var pendingMetaAtMs: Long = 0L
+
     internal const val KEEPALIVE_CHANNEL_ID = "tauritavern_ai_generation_keepalive"
     internal const val LIVE_UPDATE_CHANNEL_ID = "tauritavern_ai_generation_live_updates"
 

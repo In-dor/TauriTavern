@@ -199,12 +199,16 @@ pub(super) async fn build(
             tokenization_service: tokenization_service.clone(),
             workspace_shell: Arc::new(WorkspaceShellEngine),
             extension_tools: environment.agent_extension_tools.clone(),
+            generation_runtime: generation_runtime.clone(),
         },
     );
-    let stable_diffusion_service = Arc::new(StableDiffusionService::new(
-        repositories.stable_diffusion_repository.clone(),
-        repositories.secret_repository.clone(),
-    ));
+    let stable_diffusion_service = Arc::new(
+        StableDiffusionService::new(
+            repositories.stable_diffusion_repository.clone(),
+            repositories.secret_repository.clone(),
+        )
+        .with_generation_runtime(generation_runtime.clone()),
+    );
     let translate_service = Arc::new(TranslateService::new(
         repositories.translate_repository.clone(),
         repositories.secret_repository.clone(),

@@ -12,6 +12,7 @@ use crate::services::agent_profile_service::{
     AgentProfileResolveInput, AgentProfileService, materialize_agent_system_prompt,
 };
 use crate::services::agent_tools::{AgentToolDispatcher, BuiltinAgentToolRegistry};
+use crate::services::generation_runtime::GenerationRuntime;
 use crate::services::llm_connection_service::LlmConnectionService;
 use crate::services::mcp_service::McpService;
 use crate::services::prompt_assembly_service::PromptAssemblyService;
@@ -155,6 +156,7 @@ pub struct AgentRuntimeService {
     tool_image_normalizer: Arc<dyn tt_ports::tool_images::ToolImageNormalizer>,
     tool_registry: BuiltinAgentToolRegistry,
     tool_dispatcher: AgentToolDispatcher,
+    generation_runtime: Option<Arc<GenerationRuntime>>,
     active_runs: RwLock<HashMap<String, Arc<ActiveRunHandle>>>,
     run_lifecycle_lock: Arc<tokio::sync::Mutex<()>>,
     active_chat_commits: RwLock<HashMap<String, PendingHostChatCommit>>,
@@ -212,12 +214,18 @@ impl AgentRuntimeService {
             tool_image_normalizer,
             tool_registry,
             tool_dispatcher,
+            generation_runtime: None,
             active_runs: RwLock::new(HashMap::new()),
             run_lifecycle_lock: Arc::new(tokio::sync::Mutex::new(())),
             active_chat_commits: RwLock::new(HashMap::new()),
             active_prompt_assemblies: RwLock::new(HashMap::new()),
             active_persistent_state_metadata_updates: RwLock::new(HashMap::new()),
         }
+    }
+
+    pub fn with_generation_runtime(mut self, generation_runtime: Arc<GenerationRuntime>) -> Self {
+        self.generation_runtime = Some(generation_runtime);
+        self
     }
 
     pub fn run_lifecycle_lock(&self) -> Arc<tokio::sync::Mutex<()>> {

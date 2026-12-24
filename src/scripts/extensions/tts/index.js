@@ -40,6 +40,7 @@ import { ChutesTtsProvider } from './chutes.js';
 import { VolcengineTtsProvider } from './volcengine.js';
 import { GrokTtsProvider } from './grok.js';
 import { MimoTtsProvider } from './mimo.js';
+import { createTtsMediaBridge } from '../../../tauri/main/adapters/android/android-tts-media-bridge.js';
 
 const UPDATE_INTERVAL = 1000;
 const wrapper = new ModuleWorkerWrapper(moduleWorker);
@@ -227,8 +228,10 @@ function resetTtsPlayback() {
     // Clear currently processing jobs
     currentTtsJob = null;
     currentAudioJob = null;
+    audioPaused = false;
 
     // Reset audio element
+    audioElement.pause();
     audioElement.currentTime = 0;
     audioElement.src = '';
 
@@ -238,6 +241,7 @@ function resetTtsPlayback() {
 
     // Set audio ready to process again
     audioQueueProcessorReady = true;
+    ttsMediaBridge.stopPlayback();
 }
 
 function isTtsProcessing() {
@@ -314,10 +318,43 @@ globalThis.debugTtsPlayback = debugTtsPlayback;
 let audioElement = new Audio();
 audioElement.id = 'tts_audio';
 audioElement.autoplay = true;
+const ttsMediaBridge = createTtsMediaBridge();
+
+function formatTtsMediaTitle(char, text) {
+    const speaker = String(char || '').trim();
+    const snippet = String(text || '').replace(/\s+/g, ' ').trim().slice(0, 48);
+    if (speaker && snippet) {
+        return `${speaker} · ${snippet}`;
+    }
+    return speaker || snippet || 'TauriTavern TTS';
+}
+
+function formatTtsMediaArtist(providerName) {
+    const provider = String(providerName || '').trim();
+    return provider ? `${provider} TTS` : 'TauriTavern TTS';
+}
+
+function syncAudioElementMediaState(state) {
+    if (!currentAudioJob || ttsProviderName === 'System') {
+        return;
+    }
+    const positionMs = Number.isFinite(audioElement.currentTime) ? audioElement.currentTime * 1000 : 0;
+    const durationMs = Number.isFinite(audioElement.duration) && audioElement.duration > 0
+        ? audioElement.duration * 1000
+        : -1;
+    ttsMediaBridge.updatePlayback({
+        state,
+        title: formatTtsMediaTitle(currentAudioJob.char, currentAudioJob.text),
+        artist: formatTtsMediaArtist(ttsProviderName),
+        positionMs,
+        durationMs,
+        canPause: true,
+    });
+}
 
 /**
  * @type AudioJob[] Audio job queue
- * @typedef {{audioBlob: Blob | string, char: string}} AudioJob Audio job object
+ * @typedef {{audioBlob: Blob | string, char: string, text?: string}} AudioJob Audio job object
  */
 let audioJobQueue = [];
 /**
@@ -463,6 +500,9 @@ function completeCurrentAudioJob(audioJob) {
     }
     audioQueueProcessorReady = true;
     currentAudioJob = null;
+    if (!isTtsProcessing()) {
+        ttsMediaBridge.stopPlayback();
+    }
     // updateUiPlayState();
     wrapper.update();
 }
@@ -471,9 +511,10 @@ function completeCurrentAudioJob(audioJob) {
  * Accepts an HTTP response containing audio/mpeg data, and puts the data as a Blob() on the queue for playback
  * @param {Response} response
  * @param {string} char
+ * @param {string} [text]
  * @returns {Promise<{audioBlob: Blob|string, mimeType: string}>}
  */
-async function addAudioJob(response, char) {
+async function addAudioJob(response, char, text = '') {
     let audioBlob, mimeType;
     if (typeof response === 'string') {
         audioBlob = response;
@@ -485,7 +526,7 @@ async function addAudioJob(response, char) {
         }
         mimeType = audioBlob.type;
     }
-    audioJobQueue.push({ audioBlob, char });
+    audioJobQueue.push({ audioBlob, char, text });
     console.debug('Pushed audio job to queue.');
     return { audioBlob, mimeType };
 }
@@ -529,7 +570,7 @@ async function tts(text, voiceId, char, voiceMapKey = null) {
         if (typeof globalThis.rvcVoiceConversion === 'function' && extension_settings.rvc.enabled)
             response = await globalThis.rvcVoiceConversion(response, char, text);
 
-        const audioResult = await addAudioJob(response, char);
+        const audioResult = await addAudioJob(response, char, text);
         await eventSource.emit(event_types.TTS_AUDIO_READY, {
             messageId,
             characterName: char,
@@ -539,20 +580,38 @@ async function tts(text, voiceId, char, voiceMapKey = null) {
         });
     }
 
-    // voiceMapKey can also include segment qualifiers, e.g. '{char} ("Quotes")'
-    let response = await ttsProvider.generateTts(text, voiceId, voiceMapKey);
-
-    // If async generator, process every chunk as it comes in
-    if (typeof response[Symbol.asyncIterator] === 'function') {
-        for await (const chunk of response) {
-            await processResponse(chunk);
-        }
-    } else {
-        await processResponse(response);
+    const isSystemTts = ttsProviderName === 'System';
+    if (isSystemTts) {
+        ttsMediaBridge.updatePlayback({
+            state: 'playing',
+            title: formatTtsMediaTitle(char, text),
+            artist: formatTtsMediaArtist('System'),
+            positionMs: 0,
+            durationMs: -1,
+            canPause: false,
+        });
     }
 
-    await eventSource.emit(event_types.TTS_JOB_COMPLETE, { messageId, characterName: char });
-    completeTtsJob();
+    try {
+        // voiceMapKey can also include segment qualifiers, e.g. '{char} ("Quotes")'
+        let response = await ttsProvider.generateTts(text, voiceId, voiceMapKey);
+
+        // If async generator, process every chunk as it comes in
+        if (typeof response[Symbol.asyncIterator] === 'function') {
+            for await (const chunk of response) {
+                await processResponse(chunk);
+            }
+        } else {
+            await processResponse(response);
+        }
+
+        await eventSource.emit(event_types.TTS_JOB_COMPLETE, { messageId, characterName: char });
+        completeTtsJob();
+    } finally {
+        if (isSystemTts && ttsJobQueue.length === 0 && audioJobQueue.length === 0 && !currentAudioJob) {
+            ttsMediaBridge.stopPlayback();
+        }
+    }
 }
 
 function parseMessageSegments(text) {
@@ -1679,4 +1738,46 @@ export async function init() {
     }));
 
     document.body.appendChild(audioElement);
+    audioElement.addEventListener('playing', () => syncAudioElementMediaState('playing'));
+    audioElement.addEventListener('pause', () => {
+        if (currentAudioJob && !audioElement.ended && audioPaused) {
+            syncAudioElementMediaState('paused');
+        }
+    });
+    ttsMediaBridge.setControlHandlers({
+        onPlay() {
+            if (ttsProviderName === 'System') {
+                return;
+            }
+            if (audioPaused && currentAudioJob && audioElement.src) {
+                audioPaused = false;
+                void audioElement.play().catch(() => {});
+                syncAudioElementMediaState('playing');
+                updateUiAudioPlayState();
+                return;
+            }
+            if (audioPaused) {
+                audioPaused = false;
+                void wrapper.update();
+                updateUiAudioPlayState();
+            }
+        },
+        onPause() {
+            if (ttsProviderName === 'System') {
+                resetTtsPlayback();
+                updateUiAudioPlayState();
+                return;
+            }
+            if (currentAudioJob && !audioElement.paused) {
+                audioPaused = true;
+                audioElement.pause();
+                syncAudioElementMediaState('paused');
+                updateUiAudioPlayState();
+            }
+        },
+        onStop() {
+            resetTtsPlayback();
+            updateUiAudioPlayState();
+        },
+    });
 }

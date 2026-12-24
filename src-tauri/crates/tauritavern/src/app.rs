@@ -126,5 +126,76 @@ async fn initialize_app_state(
             "Failed to initialize application state: AppState is already managed".to_string(),
         );
     }
+    #[cfg(target_os = "android")]
+    register_android_generation_cancel(&state);
     Ok(state)
+}
+
+#[cfg(target_os = "android")]
+fn register_android_generation_cancel(state: &Arc<AppState>) {
+    let weak_state = Arc::downgrade(state);
+    crate::platform::generation_background::register_cancel_callback(Arc::new(move |task_id| {
+        let Some(state) = weak_state.upgrade() else {
+            return false;
+        };
+        let task_id = task_id.trim().to_string();
+        if !task_id.is_empty() {
+            let cancelled_gen = state.services.generation_runtime.cancel_request(&task_id);
+            let cancelled_sd = state
+                .services
+                .stable_diffusion_service
+                .cancel_request(&task_id);
+            let services = Arc::clone(&state);
+            tauri::async_runtime::spawn(async move {
+                let closed_stream = services
+                    .services
+                    .generation_runtime
+                    .close_stream(&task_id)
+                    .await;
+                let cancelled_agent = if !cancelled_gen && !cancelled_sd && !closed_stream {
+                    services
+                        .services
+                        .agent_runtime_service
+                        .cancel_run(tt_application::dto::agent_dto::AgentCancelRunDto {
+                            run_id: task_id.clone(),
+                        })
+                        .await
+                        .is_ok()
+                } else {
+                    false
+                };
+                if !cancelled_gen && !cancelled_sd && !closed_stream && !cancelled_agent {
+                    services
+                        .services
+                        .generation_runtime
+                        .force_finish_background(&task_id);
+                }
+            });
+            return true;
+        }
+
+        let services = Arc::clone(&state);
+        tauri::async_runtime::spawn(async move {
+            let _ = services
+                .services
+                .generation_runtime
+                .close_all_streams()
+                .await;
+            let active_runs = services
+                .services
+                .agent_runtime_service
+                .list_active_runs()
+                .await;
+            for run in active_runs {
+                let _ = services
+                    .services
+                    .agent_runtime_service
+                    .cancel_run(tt_application::dto::agent_dto::AgentCancelRunDto {
+                        run_id: run.run_id,
+                    })
+                    .await;
+            }
+        });
+        true
+    }));
 }

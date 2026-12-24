@@ -364,3 +364,49 @@ test('the keys exposure switch shows only what the host stored', async () => {
     expect(toggle.disabled).toBe(false);
     expect(requested).toEqual([true, true]);
 });
+
+test('Android HyperOS island card displays status, triggers setting actions, and refreshes on return', async () => {
+    const user = userEvent.setup();
+    const { container: desktopContainer } = mountApp();
+    expect(desktopContainer.textContent).not.toContain('灵动岛 / 小米超级岛');
+
+    let promoted = false;
+    const calls: string[] = [];
+    const baseStatus = {
+        isAndroid: true,
+        sdkInt: 36,
+        isXiaomi: true,
+        isHyperOsIsland: true,
+        osVersionName: 'OS4.0',
+        focusProtocol: 3,
+        supportsLiveUpdates: true,
+        canPostPromotedNotifications: false,
+        notificationsEnabled: true,
+    };
+    const options = createOptions({
+        actions: createActions({
+            refreshAndroidIslandStatus: () => ({ ...baseStatus, canPostPromotedNotifications: promoted }),
+            openPromotedNotificationSettings: () => { calls.push('promoted'); return Promise.resolve(); },
+            openXiaomiAutoStartSettings: () => { calls.push('autostart'); return Promise.resolve(); },
+            openXiaomiBatterySettings: () => { calls.push('battery'); return Promise.resolve(); },
+        }),
+    });
+    options.viewModel.androidIsland = baseStatus;
+    const { container } = mountApp(options);
+    const view = within(container);
+
+    expect(container.textContent).toContain('灵动岛 / 小米超级岛 (OS4.0)');
+    expect(container.textContent).toContain('未开启');
+
+    await user.click(view.getByRole('button', { name: '开启实时通知 / 超级岛' }));
+    await user.click(view.getByRole('button', { name: '自启动管理' }));
+    await user.click(view.getByRole('button', { name: '电池无限制' }));
+    expect(calls).toEqual(['promoted', 'autostart', 'battery']);
+
+    promoted = true;
+    act(() => {
+        window.dispatchEvent(new Event('focus'));
+    });
+    expect(container.textContent).toContain('已开启');
+    expect(view.getByRole('button', { name: '实时通知 / 超级岛设置' })).toBeTruthy();
+});

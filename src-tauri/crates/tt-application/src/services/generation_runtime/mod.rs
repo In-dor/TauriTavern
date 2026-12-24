@@ -2,12 +2,14 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 use tokio::sync::watch;
 use tt_domain::errors::DomainError;
 use tt_ports::generation_background::{
     GenerationBackgroundOutcome, GenerationBackgroundRuntime, GenerationNotice,
+    GenerationProgressUpdate, GenerationTaskKind, GenerationTaskMeta,
 };
 use tt_ports::generation_stream::{GenerationCancelReceiver, GenerationStreamSender};
 
@@ -19,10 +21,13 @@ pub use crate::services::request_cancellation::RegisteredRequest;
 mod background;
 mod stream_session;
 
-use self::background::GenerationBackgroundLease;
+pub(crate) use self::background::GenerationBackgroundLease;
 use self::stream_session::{StreamAppendOutcome, StreamSessionRegistry};
 
 pub type InterruptCleanup = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+const STREAM_PROGRESS_THROTTLE: Duration = Duration::from_millis(1500);
+const STREAM_PROGRESS_BYTE_STEP: u64 = 4 * 1024;
 
 pub struct GenerationRuntime {
     background: Option<Arc<dyn GenerationBackgroundRuntime>>,
@@ -66,8 +71,34 @@ impl GenerationRuntime {
         }
     }
 
-    fn notifies_completion(&self, quiet: bool) -> bool {
+    pub(crate) fn notifies_completion(&self, quiet: bool) -> bool {
         self.notice(quiet) == GenerationNotice::Standard
+    }
+
+    pub(crate) fn acquire_background_lease(
+        &self,
+        task_id: &str,
+        quiet: bool,
+        meta: &GenerationTaskMeta,
+    ) -> GenerationBackgroundLease {
+        GenerationBackgroundLease::start_with_meta(
+            self.background.as_ref(),
+            task_id,
+            self.notice(quiet),
+            meta,
+        )
+    }
+
+    pub fn force_finish_background(&self, task_id: &str) {
+        if let Some(background) = &self.background
+            && let Err(error) =
+                background.finish(task_id, GenerationBackgroundOutcome::Cancelled, false)
+        {
+            tracing::warn!(
+                task_id,
+                "Failed to force-finish stale AI generation background notification: {error}"
+            );
+        }
     }
 
     pub fn register_request(
@@ -84,15 +115,29 @@ impl GenerationRuntime {
         on_interrupt: Option<InterruptCleanup>,
         generation: impl Future<Output = Result<T, ApplicationError>>,
     ) -> Result<T, ApplicationError> {
+        self.run_request_with_meta(
+            request,
+            quiet,
+            GenerationTaskMeta::default(),
+            on_interrupt,
+            generation,
+        )
+        .await
+    }
+
+    pub async fn run_request_with_meta<T>(
+        &self,
+        request: RegisteredRequest<'_>,
+        quiet: bool,
+        meta: GenerationTaskMeta,
+        on_interrupt: Option<InterruptCleanup>,
+        generation: impl Future<Output = Result<T, ApplicationError>>,
+    ) -> Result<T, ApplicationError> {
         if request.is_cancelled() {
             return Err(DomainError::generation_cancelled_by_user().into());
         }
 
-        let background = GenerationBackgroundLease::start(
-            self.background.as_ref(),
-            request.id(),
-            self.notice(quiet),
-        );
+        let background = self.acquire_background_lease(request.id(), quiet, &meta);
         let result = until_cancelled(generation, request.receiver()).await;
         drop(request);
         clean_up_if_interrupted(&result, on_interrupt).await;
@@ -103,6 +148,7 @@ impl GenerationRuntime {
     pub fn cancel_request(&self, request_id: &str) -> bool {
         self.requests.cancel(request_id)
     }
+
     /// `generate` sends the upstream stream events and returns when the upstream stream ends.
     pub async fn start_stream<F, Fut>(
         self: &Arc<Self>,
@@ -115,16 +161,43 @@ impl GenerationRuntime {
         F: FnOnce(GenerationStreamSender, GenerationCancelReceiver) -> Fut + Send + 'static,
         Fut: Future<Output = Result<(), ApplicationError>> + Send + 'static,
     {
+        self.start_stream_with_meta(
+            stream_id,
+            quiet,
+            GenerationTaskMeta::default(),
+            on_interrupt,
+            generate,
+        )
+        .await
+    }
+
+    pub async fn start_stream_with_meta<F, Fut>(
+        self: &Arc<Self>,
+        stream_id: String,
+        quiet: bool,
+        meta: GenerationTaskMeta,
+        on_interrupt: Option<InterruptCleanup>,
+        generate: F,
+    ) -> Result<(), ApplicationError>
+    where
+        F: FnOnce(GenerationStreamSender, GenerationCancelReceiver) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), ApplicationError>> + Send + 'static,
+    {
         let cancel = self.streams.register(&stream_id).await?;
-        let background = GenerationBackgroundLease::start(
-            self.background.as_ref(),
-            &stream_id,
-            self.notice(quiet),
-        );
+        let background = self.acquire_background_lease(&stream_id, quiet, &meta);
+        let kind = meta.kind;
         let runtime = self.clone();
         tokio::spawn(async move {
             runtime
-                .run_stream(stream_id, quiet, generate, cancel, background, on_interrupt)
+                .run_stream(
+                    stream_id,
+                    quiet,
+                    kind,
+                    generate,
+                    cancel,
+                    background,
+                    on_interrupt,
+                )
                 .await;
         });
         Ok(())
@@ -142,10 +215,19 @@ impl GenerationRuntime {
         self.streams.close(stream_id).await
     }
 
+    pub async fn close_all_streams(&self) -> usize {
+        self.streams.close_all().await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal stream runner keeps cancellation, lease, kind, and cleanup explicit"
+    )]
     async fn run_stream<F, Fut>(
         self: Arc<Self>,
         stream_id: String,
         quiet: bool,
+        kind: GenerationTaskKind,
         generate: F,
         mut lifecycle_cancel: watch::Receiver<bool>,
         mut background: GenerationBackgroundLease,
@@ -157,7 +239,7 @@ impl GenerationRuntime {
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<String>();
         let (stop_provider, provider_cancel) = watch::channel(false);
         let generation_task = tokio::spawn(generate(sender, provider_cancel));
-        let mut received_bytes = 0_u64;
+        let mut tracker = StreamProgressTracker::new(kind);
 
         let result = loop {
             let chunk = tokio::select! {
@@ -180,8 +262,9 @@ impl GenerationRuntime {
                 continue;
             }
 
-            received_bytes = received_bytes.saturating_add(chunk.len() as u64);
-            background.report_progress(received_bytes);
+            if let Some(update) = tracker.observe_chunk(&chunk, Instant::now()) {
+                background.report_update(&update);
+            }
 
             match self.streams.append(&stream_id, chunk).await {
                 Ok(StreamAppendOutcome::Appended) => {}
@@ -208,6 +291,206 @@ impl GenerationRuntime {
         }
         background.complete(outcome, self.notifies_completion(quiet));
     }
+}
+
+struct StreamProgressTracker {
+    kind: GenerationTaskKind,
+    received_bytes: u64,
+    last_reported_bytes: u64,
+    cjk_chars: u64,
+    other_chars: u64,
+    phase: Option<&'static str>,
+    last_reported_phase: Option<&'static str>,
+    last_reported_tokens: u64,
+    last_reported_at: Option<Instant>,
+}
+
+impl StreamProgressTracker {
+    fn new(kind: GenerationTaskKind) -> Self {
+        Self {
+            kind,
+            received_bytes: 0,
+            last_reported_bytes: 0,
+            cjk_chars: 0,
+            other_chars: 0,
+            phase: None,
+            last_reported_phase: None,
+            last_reported_tokens: 0,
+            last_reported_at: None,
+        }
+    }
+
+    fn estimated_tokens(&self) -> u64 {
+        self.cjk_chars.saturating_add(self.other_chars.div_ceil(4))
+    }
+
+    fn observe_chunk(&mut self, chunk: &str, now: Instant) -> Option<GenerationProgressUpdate> {
+        self.received_bytes = self.received_bytes.saturating_add(chunk.len() as u64);
+
+        let trimmed = chunk.trim();
+        if trimmed != "[DONE]" && trimmed.starts_with('{') {
+            let delta = extract_stream_chunk_delta(trimmed);
+            if !delta.reasoning.is_empty() {
+                self.add_text(&delta.reasoning);
+                if self.phase != Some("generating") {
+                    self.phase = Some("thinking");
+                }
+            }
+            if !delta.content.is_empty() {
+                self.add_text(&delta.content);
+                self.phase = Some("generating");
+            }
+        }
+
+        let tokens = self.estimated_tokens();
+        let phase_changed = self.phase.is_some() && self.phase != self.last_reported_phase;
+        let byte_step_reached = self.last_reported_bytes == 0
+            || self.received_bytes.saturating_sub(self.last_reported_bytes)
+                >= STREAM_PROGRESS_BYTE_STEP;
+        let throttle_elapsed = self
+            .last_reported_at
+            .is_none_or(|last| now.saturating_duration_since(last) >= STREAM_PROGRESS_THROTTLE);
+        let token_progressed = tokens > self.last_reported_tokens;
+
+        let should_report =
+            phase_changed || byte_step_reached || (throttle_elapsed && token_progressed);
+        if !should_report {
+            return None;
+        }
+
+        self.last_reported_bytes = self.received_bytes;
+        self.last_reported_phase = self.phase;
+        self.last_reported_tokens = self.last_reported_tokens.max(tokens);
+        self.last_reported_at = Some(now);
+
+        Some(GenerationProgressUpdate {
+            completed_units: self.received_bytes,
+            kind: Some(self.kind),
+            phase: self.phase.map(str::to_string),
+            output_tokens: (self.last_reported_tokens > 0).then_some(self.last_reported_tokens),
+            ..Default::default()
+        })
+    }
+
+    fn add_text(&mut self, text: &str) {
+        for ch in text.chars() {
+            if is_cjk_or_wide(ch) {
+                self.cjk_chars = self.cjk_chars.saturating_add(1);
+            } else {
+                self.other_chars = self.other_chars.saturating_add(1);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct StreamChunkDelta {
+    reasoning: String,
+    content: String,
+}
+
+fn extract_stream_chunk_delta(chunk: &str) -> StreamChunkDelta {
+    let Ok(parsed) = serde_json::from_str::<Value>(chunk) else {
+        return StreamChunkDelta::default();
+    };
+    let mut delta = StreamChunkDelta::default();
+
+    // OpenAI / DeepSeek / OpenRouter / compatible chat & text completions
+    if let Some(choice) = parsed
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|c| c.first())
+    {
+        if let Some(obj) = choice.get("delta").and_then(Value::as_object) {
+            if let Some(text) = obj
+                .get("reasoning_content")
+                .or_else(|| obj.get("reasoning"))
+                .and_then(Value::as_str)
+            {
+                delta.reasoning.push_str(text);
+            }
+            if let Some(text) = obj.get("content").and_then(Value::as_str) {
+                delta.content.push_str(text);
+            }
+        }
+        if let Some(text) = choice.get("text").and_then(Value::as_str) {
+            delta.content.push_str(text);
+        }
+    }
+
+    // Anthropic Messages SSE (`content_block_delta`)
+    if let Some(obj) = parsed.get("delta").and_then(Value::as_object) {
+        if let Some(text) = obj.get("thinking").and_then(Value::as_str) {
+            delta.reasoning.push_str(text);
+        }
+        if let Some(text) = obj.get("text").and_then(Value::as_str) {
+            delta.content.push_str(text);
+        }
+        // Cohere v2 content-delta
+        if let Some(text) = obj
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(|c| c.get("text"))
+            .and_then(Value::as_str)
+        {
+            delta.content.push_str(text);
+        }
+    }
+
+    // Google Gemini / Vertex AI SSE
+    if let Some(parts) = parsed
+        .get("candidates")
+        .and_then(Value::as_array)
+        .and_then(|c| c.first())
+        .and_then(|c| c.get("content"))
+        .and_then(|c| c.get("parts"))
+        .and_then(Value::as_array)
+    {
+        for part in parts {
+            let Some(text) = part.get("text").and_then(Value::as_str) else {
+                continue;
+            };
+            if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                delta.reasoning.push_str(text);
+            } else {
+                delta.content.push_str(text);
+            }
+        }
+    }
+
+    // Fallback: llama.cpp / generic text completion / Horde
+    if delta.content.is_empty() && delta.reasoning.is_empty() {
+        if let Some(text) = parsed
+            .get("content")
+            .or_else(|| parsed.get("text"))
+            .and_then(Value::as_str)
+        {
+            delta.content.push_str(text);
+        } else if let Some(text) = parsed
+            .get("generations")
+            .and_then(Value::as_array)
+            .and_then(|g| g.first())
+            .and_then(|g| g.get("text"))
+            .and_then(Value::as_str)
+        {
+            delta.content.push_str(text);
+        }
+    }
+
+    delta
+}
+
+fn is_cjk_or_wide(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3000..=0x303F
+            | 0x3040..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFF00..=0xFFEF
+    )
 }
 
 pub(crate) fn is_quiet(payload: &Map<String, Value>) -> bool {
@@ -257,7 +540,9 @@ async fn finish_provider_after_done(
     }
 }
 
-fn background_outcome<T>(result: &Result<T, ApplicationError>) -> GenerationBackgroundOutcome {
+pub(crate) fn background_outcome<T>(
+    result: &Result<T, ApplicationError>,
+) -> GenerationBackgroundOutcome {
     match result {
         Ok(_) => GenerationBackgroundOutcome::Succeeded,
         Err(ApplicationError::Cancelled(_)) => GenerationBackgroundOutcome::Cancelled,
@@ -444,5 +729,45 @@ mod tests {
         assert!(runtime.close_stream("stream-cancelled").await);
         interrupt_done_rx.await.unwrap();
         assert_eq!(cleanups.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn stream_progress_tracker_extracts_reasoning_content_and_tokens() {
+        let mut tracker = StreamProgressTracker::new(GenerationTaskKind::Chat);
+        let t0 = Instant::now();
+
+        let reasoning = r#"{"choices":[{"delta":{"reasoning_content":"先思考一下问题"}}]}"#;
+        let first = tracker
+            .observe_chunk(reasoning, t0)
+            .expect("first reasoning chunk should emit progress");
+        assert_eq!(first.kind, Some(GenerationTaskKind::Chat));
+        assert_eq!(first.phase.as_deref(), Some("thinking"));
+        assert_eq!(first.output_tokens, Some(7));
+
+        let content = r#"{"choices":[{"delta":{"content":"Hello world!"}}]}"#;
+        let second = tracker
+            .observe_chunk(content, t0 + Duration::from_millis(100))
+            .expect("phase transition from thinking to generating should emit immediately");
+        assert_eq!(second.phase.as_deref(), Some("generating"));
+        assert_eq!(second.output_tokens, Some(10));
+
+        let anthropic =
+            r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"你好世界"}}"#;
+        assert!(
+            tracker
+                .observe_chunk(anthropic, t0 + Duration::from_millis(200))
+                .is_none(),
+            "same phase within throttle window should be throttled"
+        );
+
+        let gemini = r#"{"candidates":[{"content":{"parts":[{"text":"测试"}]}}]}"#;
+        let later = tracker
+            .observe_chunk(
+                gemini,
+                t0 + STREAM_PROGRESS_THROTTLE + Duration::from_millis(250),
+            )
+            .expect("chunk after throttle window should emit updated tokens");
+        assert_eq!(later.phase.as_deref(), Some("generating"));
+        assert_eq!(later.output_tokens, Some(16));
     }
 }

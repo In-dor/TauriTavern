@@ -32,7 +32,10 @@ class MainActivity : TauriActivity(), AndroidWebFullscreenHost {
     AndroidAiGenerationNotifier(applicationContext)
   }
   private val aiGenerationJsBridge: AndroidAiGenerationJsBridge by lazy {
-    AndroidAiGenerationJsBridge(mainHandler, aiGenerationNotifier)
+    AndroidAiGenerationJsBridge(mainHandler, aiGenerationNotifier, applicationContext)
+  }
+  private val ttsMediaJsBridge: AndroidTtsMediaJsBridge by lazy {
+    AndroidTtsMediaJsBridge(mainHandler, applicationContext)
   }
   private val systemUiJsBridge: AndroidSystemUiJsBridge by lazy {
     AndroidSystemUiJsBridge(mainHandler, windowLayout)
@@ -94,7 +97,9 @@ class MainActivity : TauriActivity(), AndroidWebFullscreenHost {
   override fun onWebViewCreate(webView: WebView) {
     this.webView = webView
     webView.addJavascriptInterface(aiGenerationJsBridge, AndroidAiGenerationJsBridge.INTERFACE_NAME)
+    webView.addJavascriptInterface(ttsMediaJsBridge, AndroidTtsMediaJsBridge.INTERFACE_NAME)
     webView.addJavascriptInterface(systemUiJsBridge, AndroidSystemUiJsBridge.INTERFACE_NAME)
+    TtsMediaControlBus.attachWebView(webView, mainHandler)
     windowLayout.onWebViewAvailable()
     sharePayloadDispatcher.requestDispatch()
   }
@@ -129,6 +134,7 @@ class MainActivity : TauriActivity(), AndroidWebFullscreenHost {
 
   override fun onDestroy() {
     isActivityDestroyed = true
+    TtsMediaControlBus.detachWebView(webView)
     mainHandler.removeCallbacksAndMessages(null)
     backgroundExecutor.shutdownNow()
     super.onDestroy()

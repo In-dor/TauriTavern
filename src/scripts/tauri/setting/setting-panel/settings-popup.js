@@ -12,6 +12,12 @@ import { applyTauriTavernSettingsUpdateEffects } from './settings-effects.js';
 import { callTauriTavernPanelPopup, createTauriTavernPanelPopup } from '../panel-popup.js';
 import { setOledBackgroundEnabled } from '../oled-background.js';
 import { buildThumbnailUrl } from '../../../../tauri/main/context/asset-path-helpers.js';
+import {
+    getAndroidIslandStatus,
+    openAndroidPromotedNotificationSettings,
+    openXiaomiAutoStartSettings,
+    openXiaomiBatterySettings,
+} from '../../../../tauri/main/adapters/android/android-island-bridge.js';
 
 const SETTINGS_STYLE_ID = 'tauritavern-settings-style';
 
@@ -359,6 +365,16 @@ async function reconcileGenerationNotificationsChange(update, capabilities) {
                 'System notification permission is disabled. To be notified when generation ends, enable notifications for TauriTavern in system settings.',
             ),
         );
+        return;
+    }
+
+    const islandStatus = getAndroidIslandStatus();
+    if (islandStatus?.supportsLiveUpdates && !islandStatus.canPostPromotedNotifications) {
+        toastr.info(
+            translate(
+                '如需在灵动岛 / 小米超级岛显示实时生成进度，请在设置中点击「开启实时通知 / 超级岛」。',
+            ),
+        );
     }
 }
 
@@ -477,6 +493,16 @@ function createSettingsActions(backgroundOptions) {
         openSync: () => runTaskOrPopup(async () => {
             const { openSyncPopup } = await import('./sync-popup.js');
             await openSyncPopup();
+        }),
+        refreshAndroidIslandStatus: () => getAndroidIslandStatus(),
+        openPromotedNotificationSettings: () => runTaskOrPopup(async () => {
+            openAndroidPromotedNotificationSettings();
+        }),
+        openXiaomiAutoStartSettings: () => runTaskOrPopup(async () => {
+            openXiaomiAutoStartSettings();
+        }),
+        openXiaomiBatterySettings: () => runTaskOrPopup(async () => {
+            openXiaomiBatterySettings();
         }),
     };
 }

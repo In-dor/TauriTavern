@@ -9,6 +9,7 @@ import {
 } from '../../../../tauri-bridge.js';
 import { getActiveIosPolicyCapabilities } from '../../../tauritavern/ios-policy.js';
 import { isOledBackgroundEnabled } from '../oled-background.js';
+import { getAndroidIslandStatus } from '../../../../tauri/main/adapters/android/android-island-bridge.js';
 import { createDataRootState, createTauriTavernSettingsState } from './settings-state.js';
 
 /**
@@ -65,6 +66,7 @@ export async function loadTauriTavernSettingsViewModel() {
     return {
         capabilities,
         dataRoot: createDataRootState(runtimePaths),
+        androidIsland: getAndroidIslandStatus(),
         values: {
             ...createTauriTavernSettingsState(settings),
             oledBackgroundEnabled: isOledBackgroundEnabled(),

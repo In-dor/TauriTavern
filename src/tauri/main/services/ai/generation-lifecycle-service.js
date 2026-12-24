@@ -93,6 +93,7 @@ function createStreamProgressReporter({
  *   statusBridge: {
  *     supportsProgressUpdates: () => boolean;
  *     reportProgress: (outputTokens: number) => boolean;
+ *     setMetadata?: ((title: string, model: string) => boolean) | undefined;
  *     handlesCompletion: () => boolean;
  *   };
  *   shouldNotifyCompletion: () => boolean;
@@ -153,9 +154,13 @@ export function createGenerationLifecycleService({
     return {
         /**
          * `chunkText` reads the output text of one stream event in the caller's response format.
-         * @param {{ quiet: boolean; chunkText: (data: string) => string }} params
+         * @param {{
+         *   quiet: boolean;
+         *   chunkText: (data: string) => string;
+         *   metadata?: { title?: string | undefined; model?: string | undefined } | undefined;
+         * }} params
          */
-        createLifecycle({ quiet, chunkText }) {
+        createLifecycle({ quiet, chunkText, metadata }) {
             let active = false;
             let canReportProgress = false;
             const progressReporter = createStreamProgressReporter({
@@ -178,6 +183,9 @@ export function createGenerationLifecycleService({
                     activeCount += 1;
 
                     if (!quiet) {
+                        if (metadata && typeof statusBridge.setMetadata === 'function') {
+                            statusBridge.setMetadata(metadata.title || '', metadata.model || '');
+                        }
                         void notificationService.prepareForGeneration()
                             .then((allowed) => {
                                 canReportProgress = allowed;

@@ -21,6 +21,7 @@ use tt_domain::models::agent::{
     WorkspacePath,
 };
 use tt_domain::models::tool::{ToolArguments, ToolInvocation};
+use tt_ports::generation_background::{GenerationProgressUpdate, GenerationTaskKind};
 use tt_ports::mcp::McpCallOutcome;
 use tt_ports::workspace_fs::WorkspaceWriteGuard;
 
@@ -81,6 +82,16 @@ impl AgentRuntimeService {
             .await?;
             let active_run = self.active_run_handle(run_id).await?;
             remove_live_tool_call(&active_run.live_projection, invocation_id, tool_call_index);
+            if prepared.invocation.kind.owns_run_status() {
+                active_run.report_background_progress(&GenerationProgressUpdate {
+                    kind: Some(GenerationTaskKind::Agent),
+                    phase: Some("tool".to_string()),
+                    step: u32::try_from(round).ok(),
+                    detail: Some(tool_name.to_string()),
+                    title: Some(profile.display_name.clone()),
+                    ..Default::default()
+                });
+            }
             let started = Instant::now();
 
             if let Err(rejection) = tool_request_gate::authorize(

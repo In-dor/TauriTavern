@@ -10,6 +10,7 @@ use tt_application::services::agent_workspace_lifecycle_service::{
     AgentRunActivity, AgentWorkspaceLifecycleService,
 };
 use tt_application::services::chat_completion_service::ChatCompletionService;
+use tt_application::services::generation_runtime::GenerationRuntime;
 use tt_application::services::llm_connection_service::LlmConnectionService;
 use tt_application::services::mcp_service::McpService;
 use tt_application::services::prompt_assembly_service::PromptAssemblyService;
@@ -39,6 +40,7 @@ pub(super) struct AgentDependencies {
     pub(super) workspace_shell: Arc<dyn WorkspaceShell>,
     pub(super) extension_tools: Arc<dyn ExtensionTools>,
     pub(super) tool_image_normalizer: Arc<dyn tt_ports::tool_images::ToolImageNormalizer>,
+    pub(super) generation_runtime: Arc<GenerationRuntime>,
 }
 
 pub(super) fn build(
@@ -54,6 +56,7 @@ pub(super) fn build(
         workspace_shell,
         extension_tools,
         tool_image_normalizer,
+        generation_runtime,
     } = dependencies;
     let agent_profile_service = Arc::new(AgentProfileService::new(
         repositories.agent_profile_repository.clone(),
@@ -71,26 +74,29 @@ pub(super) fn build(
         repositories.preset_repository.clone(),
         llm_connection_service.clone(),
     ));
-    let agent_runtime_service = Arc::new(AgentRuntimeService::new(
-        repositories.agent_run_repository.clone(),
-        repositories.agent_session_repository.clone(),
-        repositories.agent_invocation_repository.clone(),
-        repositories.workspace_repository.clone(),
-        repositories.chat_repository.clone(),
-        repositories.group_chat_repository.clone(),
-        skill_service,
-        Arc::new(ChatCompletionAgentModelGateway::new(
-            chat_completion_service,
-        )),
-        agent_profile_service.clone(),
-        llm_connection_service,
-        prompt_assembly_service.clone(),
-        mcp_service,
-        workspace_shell,
-        extension_tools,
-        tokenization_service,
-        tool_image_normalizer,
-    ));
+    let agent_runtime_service = Arc::new(
+        AgentRuntimeService::new(
+            repositories.agent_run_repository.clone(),
+            repositories.agent_session_repository.clone(),
+            repositories.agent_invocation_repository.clone(),
+            repositories.workspace_repository.clone(),
+            repositories.chat_repository.clone(),
+            repositories.group_chat_repository.clone(),
+            skill_service,
+            Arc::new(ChatCompletionAgentModelGateway::new(
+                chat_completion_service,
+            )),
+            agent_profile_service.clone(),
+            llm_connection_service,
+            prompt_assembly_service.clone(),
+            mcp_service,
+            workspace_shell,
+            extension_tools,
+            tokenization_service,
+            tool_image_normalizer,
+        )
+        .with_generation_runtime(generation_runtime),
+    );
     let agent_run_history_service = Arc::new(AgentRunHistoryService::new(
         repositories.agent_run_repository.clone(),
         repositories.settings_repository.clone(),

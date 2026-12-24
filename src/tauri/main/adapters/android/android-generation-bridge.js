@@ -9,7 +9,7 @@ export function createAndroidGenerationBridge({ bridgeName }) {
         throw new Error('AndroidGenerationBridge requires bridgeName');
     }
 
-    const hostWindow = /** @type {any} */ (window);
+    const hostWindow = /** @type {any} */ (typeof window !== 'undefined' ? window : globalThis);
 
     /**
      * @param {string} methodName

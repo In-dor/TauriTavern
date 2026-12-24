@@ -13,6 +13,22 @@ import app.tauri.plugin.Plugin
 @InvokeArg
 class StartGenerationArgs {
   lateinit var taskId: String
+  var kind: String = "chat"
+  var title: String? = null
+  var model: String? = null
+  var phase: String? = null
+}
+
+@InvokeArg
+class ProgressGenerationArgs {
+  lateinit var taskId: String
+  var kind: String? = null
+  var phase: String? = null
+  var outputTokens: Long = -1L
+  var step: Int = -1
+  var totalSteps: Int = -1
+  var detail: String? = null
+  var title: String? = null
 }
 
 @InvokeArg
@@ -36,9 +52,41 @@ class AiGenerationPlugin(
       val args = invoke.parseArgs(StartGenerationArgs::class.java)
       mainHandler.post {
         try {
-          notifier.onGenerationStart(args.taskId)
+          notifier.onGenerationStart(
+            taskId = args.taskId,
+            kind = args.kind,
+            title = args.title,
+            model = args.model,
+            phase = args.phase,
+          )
         } catch (error: Exception) {
           Log.w(LOG_TAG, "Failed to start AI generation foreground service", error)
+        }
+      }
+      invoke.resolve()
+    } catch (error: Exception) {
+      invoke.reject(error.message)
+    }
+  }
+
+  @Command
+  fun progress(invoke: Invoke) {
+    try {
+      val args = invoke.parseArgs(ProgressGenerationArgs::class.java)
+      mainHandler.post {
+        try {
+          notifier.onGenerationProgressUpdate(
+            taskId = args.taskId,
+            kind = args.kind,
+            phase = args.phase,
+            outputTokens = args.outputTokens,
+            step = args.step,
+            totalSteps = args.totalSteps,
+            detail = args.detail,
+            title = args.title,
+          )
+        } catch (error: Exception) {
+          Log.w(LOG_TAG, "Failed to report AI generation progress", error)
         }
       }
       invoke.resolve()

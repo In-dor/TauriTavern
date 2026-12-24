@@ -17,10 +17,12 @@ use super::tool_snapshot::tool_snapshot_summary;
 use super::{AgentCancelReceiver, AgentRuntimeService, PreparedInvocation, RootInvocationInput};
 use crate::errors::ApplicationError;
 use crate::services::agent_profile_service::ensure_profile_model_configured;
+use crate::services::generation_runtime::background_outcome;
 use tt_domain::models::agent::profile::{AgentModelBindingMode, ResolvedAgentProfile};
 use tt_domain::models::agent::{
     AgentInvocationStatus, AgentRunEventLevel, AgentRunStatus, WorkspacePath,
 };
+use tt_ports::generation_background::{GenerationTaskKind, GenerationTaskMeta};
 
 impl AgentRuntimeService {
     pub(super) async fn execute_agent_loop_run(
@@ -29,6 +31,12 @@ impl AgentRuntimeService {
         mut cancel: AgentCancelReceiver,
     ) {
         let run_id = input.run_id.clone();
+        let profile_title = non_empty_title(
+            &input.resolved_profile.display_name,
+            input.resolved_profile.id.as_str(),
+        );
+        self.attach_background_lease(&run_id, Some(profile_title))
+            .await;
         let mut state = RunExecutionState::default();
         let result = self
             .execute_agent_loop_run_body(input, &mut state, &mut cancel)
@@ -42,6 +50,13 @@ impl AgentRuntimeService {
         mut state: RunExecutionState,
         mut cancel: AgentCancelReceiver,
     ) {
+        let profile_title = state.foreground.as_ref().map(|frame| {
+            non_empty_title(
+                &frame.prepared.profile.display_name,
+                frame.prepared.profile.id.as_str(),
+            )
+        });
+        self.attach_background_lease(&run_id, profile_title).await;
         let result = async {
             let handle = self.active_run_handle(&run_id).await?;
             for frame in state.foreground.iter_mut().chain(&mut state.children) {
@@ -62,27 +77,55 @@ impl AgentRuntimeService {
         self.finish_execution(&run_id, state, result).await;
     }
 
+    async fn attach_background_lease(&self, run_id: &str, title: Option<String>) {
+        let Some(runtime) = &self.generation_runtime else {
+            return;
+        };
+        let Ok(handle) = self.active_run_handle(run_id).await else {
+            return;
+        };
+        let meta = GenerationTaskMeta {
+            kind: GenerationTaskKind::Agent,
+            title,
+            model: None,
+            phase: Some("thinking".to_string()),
+        };
+        let lease = runtime.acquire_background_lease(run_id, false, &meta);
+        handle.set_background_lease(lease);
+    }
+
     async fn finish_execution(
         &self,
         run_id: &str,
         state: RunExecutionState,
         result: Result<(), ApplicationError>,
     ) {
+        let handle = self.active_runs.read().await.get(run_id).cloned();
+        let outcome = background_outcome(&result);
+        let notify = self
+            .generation_runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.notifies_completion(false));
+
         if let Err(error) = self
             .finalize_agent_loop_run_result(run_id, state, result.as_ref().err(), None)
             .await
         {
             tracing::error!(target: tt_contracts::observability::USER_VISIBLE_ERROR,
                 "Agent run {run_id} could not save its final execution state: {error}");
-            let handle = self.active_runs.read().await.get(run_id).cloned();
-            let has_pending = if let Some(handle) = handle {
-                handle.pending_checkpoint.lock().await.is_some()
+            let active_handle = self.active_runs.read().await.get(run_id).cloned();
+            let has_pending = if let Some(active_handle) = active_handle {
+                active_handle.pending_checkpoint.lock().await.is_some()
             } else {
                 false
             };
             if !has_pending {
                 self.active_runs.write().await.remove(run_id);
             }
+        }
+
+        if let Some(handle) = handle {
+            handle.complete_background_lease(outcome, notify);
         }
     }
 
@@ -553,5 +596,14 @@ impl AgentRuntimeService {
         }
 
         Ok(())
+    }
+}
+
+fn non_empty_title(display_name: &str, fallback: &str) -> String {
+    let trimmed = display_name.trim();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
     }
 }

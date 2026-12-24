@@ -1,6 +1,6 @@
 <resources>
-    <string name="app_name">TauriTavern</string>
-    <string name="main_activity_title">TauriTavern</string>
+    <string name="app_name">TauriTavern Island</string>
+    <string name="main_activity_title">TauriTavern Island</string>
     <string name="notification_channel_ai_generation_name">AI Generation</string>
     <string name="notification_channel_ai_generation_description">Keeps AI generation alive in background</string>
     <string name="notification_channel_ai_live_updates_name">AI Live Updates</string>
@@ -21,4 +21,32 @@
     <string name="notification_ai_failed_body">Tap to return to TauriTavern</string>
     <string name="notification_ai_failed_body_with_code">Error %1$d • Tap to return to TauriTavern</string>
     <string name="notification_ai_failed_short">Failed</string>
+    <string name="notification_ai_failed_short_with_code">Err %1$d</string>
+
+    <string name="notification_action_stop">Stop</string>
+    <string name="notification_ai_thinking_short">Thinking</string>
+    <string name="notification_ai_generating_tokens_short">Gen %1$dt</string>
+    <string name="notification_ai_phase_thinking">Thinking…</string>
+    <string name="notification_ai_phase_tool">Tool: %1$s</string>
+
+    <string name="notification_ai_agent_title">Agent running</string>
+    <string name="notification_ai_agent_short">Agent</string>
+    <string name="notification_ai_agent_step_short">Agent #%1$d</string>
+    <string name="notification_ai_agent_steps_short">Agent %1$d/%2$d</string>
+    <string name="notification_ai_agent_tool_short">Tool %1$s</string>
+    <string name="notification_ai_done_agent_title">Agent finished</string>
+
+    <string name="notification_ai_image_title">Generating image</string>
+    <string name="notification_ai_image_body">Rendering image in background</string>
+    <string name="notification_ai_image_short">Image</string>
+    <string name="notification_ai_image_steps_short">Img %1$d/%2$d</string>
+    <string name="notification_ai_done_image_title">Image is ready</string>
+
+    <string name="notification_channel_tts_media_name">TTS Playback</string>
+    <string name="notification_channel_tts_media_description">Media controls for text-to-speech playback</string>
+    <string name="notification_tts_default_title">TTS Playback</string>
+    <string name="notification_tts_default_artist">TauriTavern TTS</string>
+    <string name="notification_tts_play">Play</string>
+    <string name="notification_tts_pause">Pause</string>
+    <string name="notification_tts_stop">Stop</string>
 </resources>

@@ -7,6 +7,7 @@ use tokio::time::Instant;
 
 use tt_domain::ios_policy::{IosPolicyActivationReport, IosPolicyScope};
 use tt_domain::models::secret::SecretKeys;
+use tt_ports::generation_background::{GenerationTaskKind, GenerationTaskMeta};
 use tt_ports::repositories::horde_repository::HordeRepository;
 use tt_ports::repositories::secret_repository::SecretRepository;
 
@@ -113,6 +114,14 @@ impl HordeService {
         let horde = self.horde()?.clone();
         let mut payload = dto.payload;
         let quiet = is_quiet(&payload);
+        let model = payload
+            .get("models")
+            .and_then(Value::as_array)
+            .and_then(|models| models.first())
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
         payload.remove("type");
         let api_key = self
             .api_key()
@@ -124,11 +133,18 @@ impl HordeService {
             .await?;
         let task_id = text::task_id(&task)?;
         let on_interrupt = text::cancel_task(horde.clone(), task_id.clone());
+        let meta = GenerationTaskMeta {
+            kind: GenerationTaskKind::Horde,
+            title: None,
+            model,
+            phase: Some("generating".to_string()),
+        };
 
         self.generation_runtime
-            .start_stream(
+            .start_stream_with_meta(
                 stream_id,
                 quiet,
+                meta,
                 Some(on_interrupt),
                 move |sender, _cancel| async move {
                     text::follow_task(horde.as_ref(), &task_id, &sender).await

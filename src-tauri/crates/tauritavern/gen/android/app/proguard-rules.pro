@@ -19,6 +19,22 @@
    public <init>();
 }
 
+# Direct JNI native bridge for background-safe AI generation cancellation.
+-keep class com.tauritavern.client.AiGenerationNativeBridge { *; }
+
+# WebView @JavascriptInterface bridges.
+-keepclassmembers class com.tauritavern.client.AndroidAiGenerationJsBridge {
+   @android.webkit.JavascriptInterface <methods>;
+}
+-keepclassmembers class com.tauritavern.client.AndroidTtsMediaJsBridge {
+   @android.webkit.JavascriptInterface <methods>;
+}
+
+# Tauri Android plugin @InvokeArg payload classes deserialized via reflection.
+-keep class com.tauritavern.client.StartGenerationArgs { *; }
+-keep class com.tauritavern.client.ProgressGenerationArgs { *; }
+-keep class com.tauritavern.client.FinishGenerationArgs { *; }
+
 # Uncomment this to preserve the line number information for
 # debugging stack traces.
 #-keepattributes SourceFile,LineNumberTable

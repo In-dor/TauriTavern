@@ -9,6 +9,7 @@ use url::Url;
 
 use tt_domain::ios_policy::{IosPolicyActivationReport, IosPolicyScope};
 use tt_domain::models::endpoint_url::parse_user_http_endpoint;
+use tt_ports::generation_background::{GenerationTaskKind, GenerationTaskMeta};
 use tt_ports::repositories::secret_repository::SecretRepository;
 use tt_ports::repositories::text_completion_repository::{
     TextCompletionEndpoint, TextCompletionRepository, TextCompletionType,
@@ -344,9 +345,15 @@ impl TextCompletionService {
             .endpoint_with_auth(prepared.server, prepared.secret_id.as_deref())
             .await?;
         let on_interrupt = self.interrupt_cleanup(&endpoint);
+        let meta = GenerationTaskMeta {
+            kind: GenerationTaskKind::Text,
+            title: None,
+            model: non_empty_str(&prepared.body, "model").map(str::to_string),
+            phase: Some("generating".to_string()),
+        };
 
         self.generation_runtime
-            .run_request(request, prepared.quiet, on_interrupt, async {
+            .run_request_with_meta(request, prepared.quiet, meta, on_interrupt, async {
                 Ok(self
                     .repository
                     .generate(
@@ -369,12 +376,19 @@ impl TextCompletionService {
             .await?;
         let on_interrupt = self.interrupt_cleanup(&endpoint);
         let repository = self.repository.clone();
+        let meta = GenerationTaskMeta {
+            kind: GenerationTaskKind::Text,
+            title: None,
+            model: non_empty_str(&prepared.body, "model").map(str::to_string),
+            phase: Some("generating".to_string()),
+        };
         let body = prepared.body;
 
         self.generation_runtime
-            .start_stream(
+            .start_stream_with_meta(
                 stream_id,
                 prepared.quiet,
+                meta,
                 on_interrupt,
                 move |sender, cancel| async move {
                     let api_type = endpoint.api_type;

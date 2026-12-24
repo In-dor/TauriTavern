@@ -1,11 +1,13 @@
-import { StrictMode, useState, useSyncExternalStore } from 'react';
+import { StrictMode, useEffect, useState, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
 
 import {
     CHAT_BACKUP_STORAGE_UNIT_BYTES,
     CHAT_BACKUP_STORAGE_UNITS,
+    formatAndroidIslandHeading,
     isZeroLimit,
     validateSettingsBoundary,
+    type AndroidIslandStatus,
     type ChatBackupStorageUnit,
     type SettingsActions,
     type SettingsBackgroundOption,
@@ -50,6 +52,7 @@ type SettingsAppProps = {
     controller: SettingsController;
     capabilities: SettingsCapabilities;
     initialDataRoot: SettingsDataRootState | null;
+    initialAndroidIsland: AndroidIslandStatus | null;
     initialKeysExposure: boolean;
     themeOptions: SettingsOption[];
     backgroundOptions: SettingsBackgroundOption[];
@@ -62,6 +65,7 @@ function SettingsApp({
     controller,
     capabilities,
     initialDataRoot,
+    initialAndroidIsland,
     initialKeysExposure,
     themeOptions,
     backgroundOptions,
@@ -73,6 +77,17 @@ function SettingsApp({
     const [appearanceOpen, setAppearanceOpen] = useState(false);
     const [keysExposure, setKeysExposure] = useState(initialKeysExposure);
     const [keysExposureBusy, setKeysExposureBusy] = useState(false);
+    const [islandStatus, setIslandStatus] = useState<AndroidIslandStatus | null>(initialAndroidIsland);
+    const refreshIsland = actions.refreshAndroidIslandStatus;
+    const islandSupported = Boolean(islandStatus?.supportsLiveUpdates);
+    useEffect(() => {
+        if (!islandSupported || !refreshIsland) return;
+        const sync = () => setIslandStatus(refreshIsland());
+        const onVis = () => { if (document.visibilityState === 'visible') sync(); };
+        window.addEventListener('focus', sync);
+        document.addEventListener('visibilitychange', onVis);
+        return () => { window.removeEventListener('focus', sync); document.removeEventListener('visibilitychange', onVis); };
+    }, [islandSupported, refreshIsland]);
 
     const chatBackupHistoryDisabled = isZeroLimit(draft.chatBackups.maxFilesPerPrefix)
         || isZeroLimit(draft.chatBackups.maxTotalFiles)
@@ -116,20 +131,26 @@ function SettingsApp({
             </header>
 
             <SettingsSection title={tr('Interface')} icon="fa-display">
-                <SettingRow
-                    label={tr('Generation notifications')}
-                    helpTopic={capabilities.backgroundShowsProgressUi
-                        ? 'generationNotificationsWithProgress'
-                        : 'generationNotifications'}
-                    helpTitle={tr('Learn more')}
-                    onHelp={showHelp}
-                >
-                    <ToggleSwitch
-                        checked={draft.generationNotificationsEnabled}
-                        ariaLabel={tr('Generation notifications')}
-                        onChange={checked => controller.updateDraft('generationNotificationsEnabled', checked)}
-                    />
+                <SettingRow label={tr('Generation notifications')} helpTopic={capabilities.backgroundShowsProgressUi ? 'generationNotificationsWithProgress' : 'generationNotifications'} helpTitle={tr('Learn more')} onHelp={showHelp}>
+                    <ToggleSwitch checked={draft.generationNotificationsEnabled} ariaLabel={tr('Generation notifications')} onChange={checked => controller.updateDraft('generationNotificationsEnabled', checked)} />
                 </SettingRow>
+
+                {islandStatus?.supportsLiveUpdates && (
+                    <div className="tt-settings-stack">
+                        <small className="tt-settings-status">
+                            {formatAndroidIslandHeading(islandStatus, tr)}
+                            <strong className={islandStatus.canPostPromotedNotifications ? 'tt-settings-hint-accent' : 'tt-settings-warning'}>
+                                {islandStatus.canPostPromotedNotifications ? tr('已开启') : tr('未开启')}
+                            </strong>
+                        </small>
+                        <div className="tt-settings-action-grid">
+                            <ActionButton label={tr(islandStatus.canPostPromotedNotifications ? '实时通知 / 超级岛设置' : '开启实时通知 / 超级岛')} icon="fa-bell" onClick={() => void actions.openPromotedNotificationSettings?.()} />
+                            {islandStatus.isXiaomi && <ActionButton label={tr('自启动管理')} icon="fa-bolt" onClick={() => void actions.openXiaomiAutoStartSettings?.()} />}
+                            {islandStatus.isXiaomi && <ActionButton label={tr('电池无限制')} icon="fa-battery-full" onClick={() => void actions.openXiaomiBatterySettings?.()} />}
+                        </div>
+                        {islandStatus.isXiaomi && <small className="tt-settings-section-note">{tr('小米设备建议同时开启「实时通知」「自启动」与「电池无限制」，确保后台生成和超级岛状态持续更新。')}</small>}
+                    </div>
+                )}
 
                 {capabilities.supportsCloseToTrayOnClose && (
                     <SettingRow
@@ -440,6 +461,7 @@ export function mountTauriTavernSettingsApp(
                 controller={controller}
                 capabilities={options.viewModel.capabilities}
                 initialDataRoot={options.viewModel.dataRoot}
+                initialAndroidIsland={options.viewModel.androidIsland ?? null}
                 initialKeysExposure={options.viewModel.values.allowKeysExposure}
                 themeOptions={options.themeOptions ?? []}
                 backgroundOptions={options.backgroundOptions ?? []}

@@ -50,6 +50,21 @@ export function createGenerationStatusBridge({ bridge }) {
 
             return bridge.call('onGenerationProgress', outputTokens);
         },
+        /**
+         * @param {string} title
+         * @param {string} model
+         */
+        setMetadata(title, model) {
+            if (!bridge.has('setGenerationMetadata')) {
+                return false;
+            }
+
+            return bridge.call(
+                'setGenerationMetadata',
+                String(title || '').trim(),
+                String(model || '').trim(),
+            );
+        },
         handlesCompletion,
     };
 }

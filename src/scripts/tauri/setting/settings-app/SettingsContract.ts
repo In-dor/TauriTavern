@@ -66,12 +66,33 @@ export type SettingsValues = {
     promptCacheTtl: string;
 };
 
+export type AndroidIslandStatus = {
+    isAndroid: boolean;
+    sdkInt: number;
+    isXiaomi: boolean;
+    isHyperOsIsland: boolean;
+    osVersionName: string;
+    focusProtocol: number;
+    supportsLiveUpdates: boolean;
+    canPostPromotedNotifications: boolean;
+    notificationsEnabled: boolean;
+};
+
 export type SettingsViewModel = {
     capabilities: SettingsCapabilities;
     values: SettingsValues;
     dataRoot: SettingsDataRootState | null;
     chatBackupStorageStats?: ChatBackupStorageStats | null;
+    androidIsland?: AndroidIslandStatus | null | undefined;
 };
+
+export function formatAndroidIslandHeading(status: AndroidIslandStatus, tr: SettingsTranslate): string {
+    if (status.isHyperOsIsland) {
+        const version = status.osVersionName || 'HyperOS';
+        return `${tr('灵动岛 / 小米超级岛')} (${version})：`;
+    }
+    return `${tr('灵动岛 / 实时通知')}：`;
+}
 
 // ── Options provided by the popup shell ─────────────────────────────────────
 
@@ -205,6 +226,10 @@ export type SettingsActions = {
     openBackendLogs: () => Promise<unknown>;
     openRequestInspector: () => Promise<unknown>;
     openSync: () => Promise<unknown>;
+    refreshAndroidIslandStatus?: (() => AndroidIslandStatus | null) | undefined;
+    openPromotedNotificationSettings?: (() => Promise<unknown>) | undefined;
+    openXiaomiAutoStartSettings?: (() => Promise<unknown>) | undefined;
+    openXiaomiBatterySettings?: (() => Promise<unknown>) | undefined;
 };
 
 export type SettingsMountOptions = {
