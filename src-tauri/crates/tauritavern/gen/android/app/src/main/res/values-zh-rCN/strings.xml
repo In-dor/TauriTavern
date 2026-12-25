@@ -26,6 +26,7 @@
     <string name="notification_ai_failed_short_with_code">失败 %1$d</string>
 
     <string name="notification_action_stop">停止</string>
+    <string name="notification_ai_action_dismiss">关闭</string>
     <string name="notification_ai_thinking_short">思考中</string>
     <string name="notification_ai_generating_tokens_short">生成 %1$dt</string>
     <string name="notification_ai_phase_thinking">正在思考…</string>

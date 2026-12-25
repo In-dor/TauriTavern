@@ -9,9 +9,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.Bundle
-import android.os.Handler
 import android.os.IBinder
-import android.os.Looper
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationCompat.ProgressStyle
@@ -24,40 +22,17 @@ class AiGenerationForegroundService : Service() {
 
   private val activeTasks = LinkedHashMap<String, TaskState>()
   private var lastUpdatedTaskId: String? = null
-  private var holdingCompletionOnIsland: Boolean = false
-  private var pendingCompletionSuccess: Boolean = true
-  private var pendingCompletionStatusCode: Int = 0
-  private var pendingCompletionKind: String = KIND_CHAT
-  private var pendingCompletionTitle: String? = null
+  private var detachedCompletionOnStop: Boolean = false
 
-  private val dismissHandler = Handler(Looper.getMainLooper())
-  private val dismissCompletionRunnable = Runnable {
-    if (activeTasks.isNotEmpty() || !holdingCompletionOnIsland) {
-      return@Runnable
-    }
-    holdingCompletionOnIsland = false
-    if (!AndroidAppPresence.isForegroundInteractive()) {
-      notificationManager.cancel(COMPLETION_NOTIFICATION_ID)
-      notificationManager.notify(
-        COMPLETION_NOTIFICATION_ID,
-        buildShadeCompletionNotification(
-          context = this,
-          success = pendingCompletionSuccess,
-          statusCode = pendingCompletionStatusCode,
-          kind = pendingCompletionKind,
-          title = pendingCompletionTitle,
-        ),
-      )
-    }
-    stopForeground(STOP_FOREGROUND_REMOVE)
-    notificationManager.cancel(NOTIFICATION_ID)
-    stopSelf()
-  }
+  @Volatile
+  private var hasActiveTasksFlag: Boolean = false
 
   override fun onCreate() {
     super.onCreate()
+    detachedCompletionOnStop = false
     runningInstance = this
     drainFallbackTasksInto(activeTasks)
+    hasActiveTasksFlag = activeTasks.isNotEmpty()
   }
 
   override fun onBind(intent: Intent?): IBinder? = null
@@ -67,7 +42,7 @@ class AiGenerationForegroundService : Service() {
 
     when (intent?.action) {
       null -> {
-        if (activeTasks.isEmpty() && !holdingCompletionOnIsland) {
+        if (activeTasks.isEmpty()) {
           stopSelf(startId)
         }
       }
@@ -81,7 +56,7 @@ class AiGenerationForegroundService : Service() {
       ACTION_GENERATION_DISMISS -> handleGenerationDismiss(intent.extras, startId)
       else -> {
         Log.w(LOG_TAG, "Ignoring unknown AI service action: ${intent.action}")
-        if (activeTasks.isEmpty() && !holdingCompletionOnIsland) {
+        if (activeTasks.isEmpty()) {
           stopSelf(startId)
         }
       }
@@ -91,23 +66,26 @@ class AiGenerationForegroundService : Service() {
   }
 
   override fun onDestroy() {
-    dismissHandler.removeCallbacks(dismissCompletionRunnable)
-    holdingCompletionOnIsland = false
     activeTasks.clear()
+    hasActiveTasksFlag = false
     if (runningInstance === this) {
       runningInstance = null
     }
-    stopForeground(STOP_FOREGROUND_REMOVE)
+    if (!detachedCompletionOnStop) {
+      stopForeground(STOP_FOREGROUND_REMOVE)
+    }
     super.onDestroy()
   }
 
   override fun onTimeout(startId: Int, fgsType: Int) {
     Log.w(LOG_TAG, "AI generation foreground service reached the Android time limit")
-    dismissHandler.removeCallbacks(dismissCompletionRunnable)
-    holdingCompletionOnIsland = false
+    detachedCompletionOnStop = false
     activeTasks.clear()
+    hasActiveTasksFlag = false
     stopForegroundAndSelf(startId)
   }
+
+  internal fun hasActiveTasks(): Boolean = hasActiveTasksFlag
 
   private fun handleGenerationStart(extras: Bundle) {
     val taskId = requireTaskId(extras)
@@ -116,8 +94,7 @@ class AiGenerationForegroundService : Service() {
     val model = extras.getString(EXTRA_MODEL)?.trim()?.takeIf { it.isNotEmpty() }
     val phase = extras.getString(EXTRA_PHASE)?.trim()?.takeIf { it.isNotEmpty() }
 
-    dismissHandler.removeCallbacks(dismissCompletionRunnable)
-    holdingCompletionOnIsland = false
+    detachedCompletionOnStop = false
     notificationManager.cancel(COMPLETION_NOTIFICATION_ID)
 
     val existing = activeTasks[taskId]
@@ -137,6 +114,7 @@ class AiGenerationForegroundService : Service() {
       if (model != null) existing.model = model
       if (phase != null) existing.phase = phase
     }
+    hasActiveTasksFlag = activeTasks.isNotEmpty()
     lastUpdatedTaskId = taskId
 
     renderActiveNotification(startForeground = true)
@@ -144,9 +122,7 @@ class AiGenerationForegroundService : Service() {
 
   private fun handleGenerationProgress(extras: Bundle, startId: Int) {
     if (activeTasks.isEmpty()) {
-      if (!holdingCompletionOnIsland) {
-        stopSelf(startId)
-      }
+      stopSelf(startId)
       return
     }
 
@@ -174,9 +150,7 @@ class AiGenerationForegroundService : Service() {
 
   private fun handleGenerationMetadata(extras: Bundle, startId: Int) {
     if (activeTasks.isEmpty()) {
-      if (!holdingCompletionOnIsland) {
-        stopSelf(startId)
-      }
+      stopSelf(startId)
       return
     }
 
@@ -216,6 +190,7 @@ class AiGenerationForegroundService : Service() {
     val showCompletionNotification = extras.getBoolean(EXTRA_SHOW_COMPLETION_NOTIFICATION)
 
     val removed = activeTasks.remove(taskId)
+    hasActiveTasksFlag = activeTasks.isNotEmpty()
     if (removed == null) {
       Log.w(LOG_TAG, "Ignoring completion for unknown AI generation task: $taskId")
     }
@@ -229,8 +204,6 @@ class AiGenerationForegroundService : Service() {
     val finishedKind = removed?.kind ?: KIND_CHAT
     val finishedTitle = removed?.title
 
-    dismissHandler.removeCallbacks(dismissCompletionRunnable)
-
     if (
       showCompletionNotification &&
         outcome != OUTCOME_CANCELLED &&
@@ -238,12 +211,6 @@ class AiGenerationForegroundService : Service() {
     ) {
       val success = outcome == OUTCOME_SUCCEEDED
       if (supportsLiveUpdates()) {
-        pendingCompletionSuccess = success
-        pendingCompletionStatusCode = statusCode
-        pendingCompletionKind = finishedKind
-        pendingCompletionTitle = finishedTitle
-        holdingCompletionOnIsland = true
-
         val doneIslandNotification =
           buildLiveUpdateCompletionIslandNotification(
             context = this,
@@ -252,8 +219,10 @@ class AiGenerationForegroundService : Service() {
             kind = finishedKind,
             title = finishedTitle,
           )
-        postForegroundOrNotify(doneIslandNotification)
-        dismissHandler.postDelayed(dismissCompletionRunnable, COMPLETION_ISLAND_HOLD_MS)
+        detachedCompletionOnStop = true
+        stopForeground(STOP_FOREGROUND_DETACH)
+        runCatching { notificationManager.notify(NOTIFICATION_ID, doneIslandNotification) }
+        stopSelfResult(startId)
         return
       }
 
@@ -270,7 +239,7 @@ class AiGenerationForegroundService : Service() {
       )
     }
 
-    holdingCompletionOnIsland = false
+    detachedCompletionOnStop = false
     stopForegroundAndSelf(startId)
   }
 
@@ -281,6 +250,7 @@ class AiGenerationForegroundService : Service() {
     } else {
       activeTasks.remove(taskId)
     }
+    hasActiveTasksFlag = activeTasks.isNotEmpty()
 
     if (activeTasks.isNotEmpty()) {
       if (supportsLiveUpdates()) {
@@ -289,23 +259,9 @@ class AiGenerationForegroundService : Service() {
       return
     }
 
-    dismissHandler.removeCallbacks(dismissCompletionRunnable)
-    holdingCompletionOnIsland = false
+    detachedCompletionOnStop = false
     notificationManager.cancel(COMPLETION_NOTIFICATION_ID)
     stopForegroundAndSelf(startId)
-  }
-
-  internal fun dismissCompletionHoldNowIfIdle() {
-    dismissHandler.post {
-      if (activeTasks.isNotEmpty() || !holdingCompletionOnIsland) {
-        return@post
-      }
-      dismissHandler.removeCallbacks(dismissCompletionRunnable)
-      holdingCompletionOnIsland = false
-      stopForeground(STOP_FOREGROUND_REMOVE)
-      notificationManager.cancel(NOTIFICATION_ID)
-      stopSelf()
-    }
   }
 
   private fun renderActiveNotification(startForeground: Boolean) {
@@ -347,6 +303,7 @@ class AiGenerationForegroundService : Service() {
   }
 
   private fun stopForegroundAndSelf(startId: Int) {
+    detachedCompletionOnStop = false
     stopForeground(STOP_FOREGROUND_REMOVE)
     notificationManager.cancel(NOTIFICATION_ID)
     stopSelfResult(startId)
@@ -367,9 +324,9 @@ class AiGenerationForegroundService : Service() {
 
   companion object {
     private const val LOG_TAG = "TauriTavernAI"
-    private const val COMPLETION_ISLAND_HOLD_MS = 8_000L
     private const val MAX_PILL_CHARS = 11
     private const val REQUEST_CODE_STOP_GENERATION = 42002
+    private const val REQUEST_CODE_DISMISS_COMPLETION = 42003
 
     const val ACTION_GENERATION_START = "com.tauritavern.client.action.AI_GENERATION_START"
     const val ACTION_GENERATION_PROGRESS = "com.tauritavern.client.action.AI_GENERATION_PROGRESS"
@@ -415,14 +372,12 @@ class AiGenerationForegroundService : Service() {
     private val fallbackLock = Any()
     private val fallbackTasks = LinkedHashMap<String, TaskState>()
     private var fallbackLastUpdatedTaskId: String? = null
-    private val fallbackHandler = Handler(Looper.getMainLooper())
-    private var fallbackDismissRunnable: Runnable? = null
 
     internal fun supportsLiveUpdates(): Boolean =
       Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA
 
     internal fun hasActiveOrFallbackTasks(): Boolean {
-      if (runningInstance != null) {
+      if (runningInstance?.hasActiveTasks() == true) {
         return true
       }
       synchronized(fallbackLock) {
@@ -440,8 +395,6 @@ class AiGenerationForegroundService : Service() {
         }
         fallbackTasks.clear()
         fallbackLastUpdatedTaskId = null
-        fallbackDismissRunnable?.let { fallbackHandler.removeCallbacks(it) }
-        fallbackDismissRunnable = null
       }
     }
 
@@ -456,8 +409,6 @@ class AiGenerationForegroundService : Service() {
       AndroidAiGenerationNotifier.ensureNotificationChannels(context)
       val primary =
         synchronized(fallbackLock) {
-          fallbackDismissRunnable?.let { fallbackHandler.removeCallbacks(it) }
-          fallbackDismissRunnable = null
           val existing = fallbackTasks[taskId]
           if (existing == null) {
             fallbackTasks[taskId] =
@@ -596,28 +547,6 @@ class AiGenerationForegroundService : Service() {
               buildLiveUpdateCompletionIslandNotification(context, success, statusCode, kind, title),
             )
           }
-          val appCtx = context.applicationContext
-          val dismiss = Runnable {
-            synchronized(fallbackLock) {
-              if (fallbackTasks.isNotEmpty()) {
-                return@Runnable
-              }
-              fallbackDismissRunnable = null
-            }
-            if (!AndroidAppPresence.isForegroundInteractive()) {
-              nm.cancel(COMPLETION_NOTIFICATION_ID)
-              nm.notify(
-                COMPLETION_NOTIFICATION_ID,
-                buildShadeCompletionNotification(appCtx, success, statusCode, kind, title),
-              )
-            }
-            nm.cancel(NOTIFICATION_ID)
-          }
-          synchronized(fallbackLock) {
-            fallbackDismissRunnable?.let { fallbackHandler.removeCallbacks(it) }
-            fallbackDismissRunnable = dismiss
-          }
-          fallbackHandler.postDelayed(dismiss, COMPLETION_ISLAND_HOLD_MS)
           return
         }
 
@@ -631,29 +560,12 @@ class AiGenerationForegroundService : Service() {
       nm.cancel(NOTIFICATION_ID)
     }
 
-    internal fun dismissCompletionHoldIfIdle(context: Context) {
-      runningInstance?.dismissCompletionHoldNowIfIdle()
-      synchronized(fallbackLock) {
-        val pending = fallbackDismissRunnable
-        if (pending != null && fallbackTasks.isEmpty()) {
-          fallbackHandler.removeCallbacks(pending)
-          fallbackDismissRunnable = null
-          val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-          nm?.cancel(NOTIFICATION_ID)
-        }
-      }
-    }
-
     internal fun dismissActiveOrFallback(context: Context, taskId: String) {
       synchronized(fallbackLock) {
         if (taskId.isBlank()) {
           fallbackTasks.clear()
         } else {
           fallbackTasks.remove(taskId)
-        }
-        if (fallbackTasks.isEmpty()) {
-          fallbackDismissRunnable?.let { fallbackHandler.removeCallbacks(it) }
-          fallbackDismissRunnable = null
         }
       }
 
@@ -866,6 +778,20 @@ class AiGenerationForegroundService : Service() {
       )
     }
 
+    private fun buildDismissCompletionPendingIntent(context: Context): PendingIntent {
+      val dismissIntent =
+        Intent(context, AiGenerationActionReceiver::class.java).apply {
+          action = AiGenerationActionReceiver.ACTION_DISMISS_COMPLETION
+          setPackage(context.packageName)
+        }
+      return PendingIntent.getBroadcast(
+        context,
+        REQUEST_CODE_DISMISS_COMPLETION,
+        dismissIntent,
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+      )
+    }
+
     internal fun buildKeepAliveNotification(context: Context, task: TaskState): Notification {
       return NotificationCompat.Builder(context, AndroidAiGenerationNotifier.KEEPALIVE_CHANNEL_ID)
         .setSmallIcon(R.mipmap.ic_launcher)
@@ -1022,6 +948,11 @@ class AiGenerationForegroundService : Service() {
           .setWhen(System.currentTimeMillis())
           .setUsesChronometer(false)
           .setContentIntent(AndroidAiGenerationNotifier.buildLaunchIntent(context))
+          .addAction(
+            0,
+            context.getString(R.string.notification_ai_action_dismiss),
+            buildDismissCompletionPendingIntent(context),
+          )
 
       if (!isHyperOs && success) {
         val segmentColor = 0xFF86F7FA.toInt()

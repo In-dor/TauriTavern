@@ -59,7 +59,9 @@ class AndroidAiGenerationNotifier(
     val notificationManager =
       appContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
     notificationManager?.cancel(AiGenerationForegroundService.COMPLETION_NOTIFICATION_ID)
-    AiGenerationForegroundService.dismissCompletionHoldIfIdle(appContext)
+    if (!AiGenerationForegroundService.hasActiveOrFallbackTasks()) {
+      notificationManager?.cancel(AiGenerationForegroundService.NOTIFICATION_ID)
+    }
   }
 
   fun onGenerationProgress(outputTokens: Long) {
