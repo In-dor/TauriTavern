@@ -7,9 +7,17 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.os.VibrationAttributes
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationCompat.ProgressStyle
@@ -23,6 +31,9 @@ class AiGenerationForegroundService : Service() {
   private val activeTasks = LinkedHashMap<String, TaskState>()
   private var lastUpdatedTaskId: String? = null
   private var detachedCompletionOnStop: Boolean = false
+  private var latestStartId: Int = -1
+  private val detachHandler = Handler(Looper.getMainLooper())
+  private var pendingDetachRunnable: Runnable? = null
 
   @Volatile
   private var hasActiveTasksFlag: Boolean = false
@@ -30,6 +41,8 @@ class AiGenerationForegroundService : Service() {
   override fun onCreate() {
     super.onCreate()
     detachedCompletionOnStop = false
+    latestStartId = -1
+    cancelPendingDetach()
     runningInstance = this
     drainFallbackTasksInto(activeTasks)
     hasActiveTasksFlag = activeTasks.isNotEmpty()
@@ -38,11 +51,12 @@ class AiGenerationForegroundService : Service() {
   override fun onBind(intent: Intent?): IBinder? = null
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    latestStartId = startId
     AndroidAiGenerationNotifier.ensureNotificationChannels(this)
 
     when (intent?.action) {
       null -> {
-        if (activeTasks.isEmpty()) {
+        if (activeTasks.isEmpty() && pendingDetachRunnable == null) {
           stopSelf(startId)
         }
       }
@@ -56,7 +70,7 @@ class AiGenerationForegroundService : Service() {
       ACTION_GENERATION_DISMISS -> handleGenerationDismiss(intent.extras, startId)
       else -> {
         Log.w(LOG_TAG, "Ignoring unknown AI service action: ${intent.action}")
-        if (activeTasks.isEmpty()) {
+        if (activeTasks.isEmpty() && pendingDetachRunnable == null) {
           stopSelf(startId)
         }
       }
@@ -66,6 +80,8 @@ class AiGenerationForegroundService : Service() {
   }
 
   override fun onDestroy() {
+    cancelPendingDetach()
+    detachHandler.removeCallbacksAndMessages(null)
     activeTasks.clear()
     hasActiveTasksFlag = false
     if (runningInstance === this) {
@@ -79,6 +95,7 @@ class AiGenerationForegroundService : Service() {
 
   override fun onTimeout(startId: Int, fgsType: Int) {
     Log.w(LOG_TAG, "AI generation foreground service reached the Android time limit")
+    cancelPendingDetach()
     detachedCompletionOnStop = false
     activeTasks.clear()
     hasActiveTasksFlag = false
@@ -87,6 +104,31 @@ class AiGenerationForegroundService : Service() {
 
   internal fun hasActiveTasks(): Boolean = hasActiveTasksFlag
 
+  private fun cancelPendingDetach() {
+    pendingDetachRunnable?.let { detachHandler.removeCallbacks(it) }
+    pendingDetachRunnable = null
+  }
+
+  internal fun cancelPendingDetachAndDismissNowIfIdle() {
+    val action = {
+      if (activeTasks.isEmpty()) {
+        val hadPendingDetach = pendingDetachRunnable != null
+        cancelPendingDetach()
+        if (hadPendingDetach || !detachedCompletionOnStop) {
+          detachedCompletionOnStop = false
+          stopForeground(STOP_FOREGROUND_REMOVE)
+          notificationManager.cancel(NOTIFICATION_ID)
+          stopSelf()
+        }
+      }
+    }
+    if (Looper.myLooper() == Looper.getMainLooper()) {
+      action()
+    } else {
+      detachHandler.post(action)
+    }
+  }
+
   private fun handleGenerationStart(extras: Bundle) {
     val taskId = requireTaskId(extras)
     val kind = normalizeKind(extras.getString(EXTRA_KIND))
@@ -94,6 +136,7 @@ class AiGenerationForegroundService : Service() {
     val model = extras.getString(EXTRA_MODEL)?.trim()?.takeIf { it.isNotEmpty() }
     val phase = extras.getString(EXTRA_PHASE)?.trim()?.takeIf { it.isNotEmpty() }
 
+    cancelPendingDetach()
     detachedCompletionOnStop = false
     notificationManager.cancel(COMPLETION_NOTIFICATION_ID)
 
@@ -122,7 +165,9 @@ class AiGenerationForegroundService : Service() {
 
   private fun handleGenerationProgress(extras: Bundle, startId: Int) {
     if (activeTasks.isEmpty()) {
-      stopSelf(startId)
+      if (pendingDetachRunnable == null) {
+        stopSelf(startId)
+      }
       return
     }
 
@@ -150,7 +195,9 @@ class AiGenerationForegroundService : Service() {
 
   private fun handleGenerationMetadata(extras: Bundle, startId: Int) {
     if (activeTasks.isEmpty()) {
-      stopSelf(startId)
+      if (pendingDetachRunnable == null) {
+        stopSelf(startId)
+      }
       return
     }
 
@@ -207,7 +254,7 @@ class AiGenerationForegroundService : Service() {
     if (
       showCompletionNotification &&
         outcome != OUTCOME_CANCELLED &&
-        !AndroidAppPresence.isForegroundInteractive()
+        !AndroidAppPresence.isForegroundInteractive(this)
     ) {
       val success = outcome == OUTCOME_SUCCEEDED
       if (supportsLiveUpdates()) {
@@ -219,10 +266,25 @@ class AiGenerationForegroundService : Service() {
             kind = finishedKind,
             title = finishedTitle,
           )
-        detachedCompletionOnStop = true
-        stopForeground(STOP_FOREGROUND_DETACH)
-        runCatching { notificationManager.notify(NOTIFICATION_ID, doneIslandNotification) }
-        stopSelfResult(startId)
+        cancelPendingDetach()
+        detachedCompletionOnStop = false
+        postForegroundOrNotify(doneIslandNotification)
+        vibrateCompletionIfAllowed(this)
+        val detachRunnable =
+          object : Runnable {
+            override fun run() {
+              if (pendingDetachRunnable !== this || activeTasks.isNotEmpty()) {
+                return
+              }
+              pendingDetachRunnable = null
+              detachedCompletionOnStop = true
+              stopForeground(STOP_FOREGROUND_DETACH)
+              runCatching { notificationManager.notify(NOTIFICATION_ID, doneIslandNotification) }
+              stopSelfResult(if (latestStartId > 0) latestStartId else startId)
+            }
+          }
+        pendingDetachRunnable = detachRunnable
+        detachHandler.postDelayed(detachRunnable, COMPLETION_DETACH_DELAY_MS)
         return
       }
 
@@ -239,6 +301,7 @@ class AiGenerationForegroundService : Service() {
       )
     }
 
+    cancelPendingDetach()
     detachedCompletionOnStop = false
     stopForegroundAndSelf(startId)
   }
@@ -259,6 +322,7 @@ class AiGenerationForegroundService : Service() {
       return
     }
 
+    cancelPendingDetach()
     detachedCompletionOnStop = false
     notificationManager.cancel(COMPLETION_NOTIFICATION_ID)
     stopForegroundAndSelf(startId)
@@ -324,6 +388,8 @@ class AiGenerationForegroundService : Service() {
 
   companion object {
     private const val LOG_TAG = "TauriTavernAI"
+    private const val COMPLETION_VIBRATION_MS = 180L
+    private const val COMPLETION_DETACH_DELAY_MS = 350L
     private const val MAX_PILL_CHARS = 11
     private const val REQUEST_CODE_STOP_GENERATION = 42002
     private const val REQUEST_CODE_DISMISS_COMPLETION = 42003
@@ -382,6 +448,71 @@ class AiGenerationForegroundService : Service() {
       }
       synchronized(fallbackLock) {
         return fallbackTasks.isNotEmpty()
+      }
+    }
+
+    internal fun cancelPendingDetachAndDismissIfIdle() {
+      runningInstance?.cancelPendingDetachAndDismissNowIfIdle()
+    }
+
+    internal fun vibrateCompletionIfAllowed(context: Context) {
+      val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+      val interruptionFilter = runCatching { nm?.currentInterruptionFilter }.getOrNull()
+      if (
+        interruptionFilter != null &&
+          interruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL &&
+          interruptionFilter != NotificationManager.INTERRUPTION_FILTER_UNKNOWN
+      ) {
+        return
+      }
+
+      val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+      val ringerMode = runCatching { audioManager?.ringerMode }.getOrNull()
+      if (ringerMode == AudioManager.RINGER_MODE_SILENT) {
+        return
+      }
+
+      runCatching {
+        val effect =
+          VibrationEffect.createOneShot(
+            COMPLETION_VIBRATION_MS,
+            VibrationEffect.DEFAULT_AMPLITUDE,
+          )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+          val vibratorManager =
+            context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+              ?: return@runCatching
+          val vibrator = vibratorManager.defaultVibrator
+          if (!vibrator.hasVibrator()) return@runCatching
+          val attributes =
+            VibrationAttributes.Builder()
+              .setUsage(VibrationAttributes.USAGE_NOTIFICATION)
+              .build()
+          vibrator.vibrate(effect, attributes)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+          val vibratorManager =
+            context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+              ?: return@runCatching
+          val vibrator = vibratorManager.defaultVibrator
+          if (!vibrator.hasVibrator()) return@runCatching
+          val audioAttributes =
+            AudioAttributes.Builder()
+              .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+              .build()
+          @Suppress("DEPRECATION")
+          vibrator.vibrate(effect, audioAttributes)
+        } else {
+          @Suppress("DEPRECATION")
+          val vibrator =
+            context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator ?: return@runCatching
+          if (!vibrator.hasVibrator()) return@runCatching
+          val audioAttributes =
+            AudioAttributes.Builder()
+              .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+              .build()
+          @Suppress("DEPRECATION")
+          vibrator.vibrate(effect, audioAttributes)
+        }
       }
     }
 
@@ -536,7 +667,7 @@ class AiGenerationForegroundService : Service() {
       if (
         showCompletionNotification &&
           outcome != OUTCOME_CANCELLED &&
-          !AndroidAppPresence.isForegroundInteractive()
+          !AndroidAppPresence.isForegroundInteractive(context)
       ) {
         AndroidAiGenerationNotifier.ensureNotificationChannels(context)
         val success = outcome == OUTCOME_SUCCEEDED
@@ -547,6 +678,7 @@ class AiGenerationForegroundService : Service() {
               buildLiveUpdateCompletionIslandNotification(context, success, statusCode, kind, title),
             )
           }
+          vibrateCompletionIfAllowed(context)
           return
         }
 
