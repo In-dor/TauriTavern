@@ -182,6 +182,41 @@ test('Android island bridge parses HyperOS status JSON safely and dispatches set
         }).getStatus(),
         null,
     );
+
+    const genericOpened = [];
+    const genericIsland = createAndroidIslandBridge({
+        host: {
+            TauriTavernAndroidAiBridge: {
+                getIslandStatusJson: () => JSON.stringify({
+                    isAndroid: true,
+                    sdkInt: 36,
+                    isXiaomi: false,
+                    isHyperOsIsland: false,
+                    osVersionName: '',
+                    focusProtocol: 0,
+                    supportsLiveUpdates: true,
+                    canPostPromotedNotifications: true,
+                    notificationsEnabled: true,
+                }),
+                openPromotedNotificationSettings: () => { genericOpened.push('promoted'); return true; },
+                openXiaomiBatterySettings: () => { genericOpened.push('battery'); return true; },
+            },
+        },
+    });
+    assert.deepEqual(genericIsland.getStatus(), {
+        isAndroid: true,
+        sdkInt: 36,
+        isXiaomi: false,
+        isHyperOsIsland: false,
+        osVersionName: '',
+        focusProtocol: 0,
+        supportsLiveUpdates: true,
+        canPostPromotedNotifications: true,
+        notificationsEnabled: true,
+    });
+    assert.equal(genericIsland.openPromotedNotificationSettings(), true);
+    assert.equal(genericIsland.openXiaomiBatterySettings(), true);
+    assert.deepEqual(genericOpened, ['promoted', 'battery']);
 });
 
 test('TTS media bridge syncs Web MediaSession + Android native bridge and handles remote controls', () => {

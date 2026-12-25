@@ -81,29 +81,30 @@ object HyperOsSettingsIntents {
     )
 
   fun openXiaomiBatterySettings(context: Context): Boolean {
-    val label =
-      runCatching {
-        context.applicationInfo.loadLabel(context.packageManager).toString()
-      }.getOrDefault(context.packageName)
-
-    return launchFirst(
-      context,
-      listOf(
-        Intent()
-          .setComponent(
-            ComponentName(
-              "com.miui.powerkeeper",
-              "com.miui.powerkeeper.ui.HiddenAppsConfigActivity",
-            ),
-          )
-          .apply {
-            putExtra("package_name", context.packageName)
-            putExtra("package_label", label)
-          },
-        Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
-        appDetailsIntent(context),
-      ),
-    )
+    val candidates = buildList {
+      if (HyperOsDetector.isXiaomi()) {
+        val label =
+          runCatching {
+            context.applicationInfo.loadLabel(context.packageManager).toString()
+          }.getOrDefault(context.packageName)
+        add(
+          Intent()
+            .setComponent(
+              ComponentName(
+                "com.miui.powerkeeper",
+                "com.miui.powerkeeper.ui.HiddenAppsConfigActivity",
+              ),
+            )
+            .apply {
+              putExtra("package_name", context.packageName)
+              putExtra("package_label", label)
+            },
+        )
+      }
+      add(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+      add(appDetailsIntent(context))
+    }
+    return launchFirst(context, candidates)
   }
 
   private fun appDetailsIntent(context: Context): Intent =

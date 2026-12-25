@@ -4,6 +4,9 @@ import { createRoot } from 'react-dom/client';
 import {
     CHAT_BACKUP_STORAGE_UNIT_BYTES,
     CHAT_BACKUP_STORAGE_UNITS,
+    formatAndroidBackgroundHint,
+    formatAndroidBatteryActionLabel,
+    formatAndroidIslandActionLabel,
     formatAndroidIslandHeading,
     isZeroLimit,
     validateSettingsBoundary,
@@ -144,11 +147,11 @@ function SettingsApp({
                             </strong>
                         </small>
                         <div className="tt-settings-action-grid">
-                            <ActionButton label={tr(islandStatus.canPostPromotedNotifications ? '实时通知 / 超级岛设置' : '开启实时通知 / 超级岛')} icon="fa-bell" onClick={() => void actions.openPromotedNotificationSettings?.()} />
+                            <ActionButton label={formatAndroidIslandActionLabel(islandStatus, tr)} icon="fa-bell" onClick={() => void actions.openPromotedNotificationSettings?.()} />
                             {islandStatus.isXiaomi && <ActionButton label={tr('自启动管理')} icon="fa-bolt" onClick={() => void actions.openXiaomiAutoStartSettings?.()} />}
-                            {islandStatus.isXiaomi && <ActionButton label={tr('电池无限制')} icon="fa-battery-full" onClick={() => void actions.openXiaomiBatterySettings?.()} />}
+                            <ActionButton label={formatAndroidBatteryActionLabel(islandStatus, tr)} icon="fa-battery-full" onClick={() => void actions.openXiaomiBatterySettings?.()} />
                         </div>
-                        {islandStatus.isXiaomi && <small className="tt-settings-section-note">{tr('小米设备建议同时开启「实时通知」「自启动」与「电池无限制」，确保后台生成和超级岛状态持续更新。')}</small>}
+                        <small className="tt-settings-section-note">{formatAndroidBackgroundHint(islandStatus, tr)}</small>
                     </div>
                 )}
 

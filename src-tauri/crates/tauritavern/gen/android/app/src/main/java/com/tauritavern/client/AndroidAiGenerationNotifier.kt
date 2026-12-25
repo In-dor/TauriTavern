@@ -239,6 +239,7 @@ class AndroidAiGenerationNotifier(
 
     internal const val KEEPALIVE_CHANNEL_ID = "tauritavern_ai_generation_keepalive"
     internal const val LIVE_UPDATE_CHANNEL_ID = "tauritavern_ai_generation_live_updates"
+    internal const val COMPLETION_CHANNEL_ID = "tauritavern_ai_generation_completion"
 
     internal fun ensureNotificationChannels(context: Context) {
       if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
@@ -273,8 +274,20 @@ class AndroidAiGenerationNotifier(
           setShowBadge(false)
         }
 
+      val completionChannel =
+        NotificationChannel(
+          COMPLETION_CHANNEL_ID,
+          context.getString(R.string.notification_channel_ai_completion_name),
+          NotificationManager.IMPORTANCE_DEFAULT,
+        ).apply {
+          description =
+            context.getString(R.string.notification_channel_ai_completion_description)
+          setShowBadge(true)
+        }
+
       notificationManager.createNotificationChannel(keepAliveChannel)
       notificationManager.createNotificationChannel(liveUpdateChannel)
+      notificationManager.createNotificationChannel(completionChannel)
     }
 
     internal fun buildLaunchIntent(context: Context): PendingIntent {

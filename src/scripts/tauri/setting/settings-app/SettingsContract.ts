@@ -94,6 +94,24 @@ export function formatAndroidIslandHeading(status: AndroidIslandStatus, tr: Sett
     return `${tr('灵动岛 / 实时通知')}：`;
 }
 
+export function formatAndroidIslandActionLabel(status: AndroidIslandStatus, tr: SettingsTranslate): string {
+    if (status.isHyperOsIsland) {
+        return tr(status.canPostPromotedNotifications ? '实时通知 / 超级岛设置' : '开启实时通知 / 超级岛');
+    }
+    return tr(status.canPostPromotedNotifications ? '实时通知 / 灵动岛设置' : '开启实时通知 / 灵动岛');
+}
+
+export function formatAndroidBatteryActionLabel(status: AndroidIslandStatus, tr: SettingsTranslate): string {
+    return tr(status.isXiaomi ? '电池无限制' : '忽略电池优化');
+}
+
+export function formatAndroidBackgroundHint(status: AndroidIslandStatus, tr: SettingsTranslate): string {
+    if (status.isXiaomi) {
+        return tr('小米 HyperOS 建议同时开启「自启动」与「电池无限制」，避免切后台生成时被墓碑冻结。');
+    }
+    return tr('建议关闭电池优化以防止切后台时流式输出与实时通知被系统冻结（ColorOS / 三星等机型请同时确认系统实时通知开关）。');
+}
+
 // ── Options provided by the popup shell ─────────────────────────────────────
 
 export type SettingsOption = {

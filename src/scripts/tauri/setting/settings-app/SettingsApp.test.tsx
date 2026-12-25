@@ -410,3 +410,48 @@ test('Android HyperOS island card displays status, triggers setting actions, and
     expect(container.textContent).toContain('已开启');
     expect(view.getByRole('button', { name: '实时通知 / 超级岛设置' })).toBeTruthy();
 });
+
+test('non-Xiaomi Android 16+ island card uses neutral copy, hides autostart, and exposes battery shortcut', async () => {
+    const user = userEvent.setup();
+    let promoted = false;
+    const calls: string[] = [];
+    const baseStatus = {
+        isAndroid: true,
+        sdkInt: 36,
+        isXiaomi: false,
+        isHyperOsIsland: false,
+        osVersionName: '',
+        focusProtocol: 0,
+        supportsLiveUpdates: true,
+        canPostPromotedNotifications: false,
+        notificationsEnabled: true,
+    };
+    const options = createOptions({
+        actions: createActions({
+            refreshAndroidIslandStatus: () => ({ ...baseStatus, canPostPromotedNotifications: promoted }),
+            openPromotedNotificationSettings: () => { calls.push('promoted'); return Promise.resolve(); },
+            openXiaomiAutoStartSettings: () => { calls.push('autostart'); return Promise.resolve(); },
+            openXiaomiBatterySettings: () => { calls.push('battery'); return Promise.resolve(); },
+        }),
+    });
+    options.viewModel.androidIsland = baseStatus;
+    const { container } = mountApp(options);
+    const view = within(container);
+
+    expect(container.textContent).toContain('灵动岛 / 实时通知');
+    expect(container.textContent).not.toContain('超级岛');
+    expect(container.textContent).toContain('建议关闭电池优化以防止切后台时流式输出与实时通知被系统冻结');
+    expect(view.queryByRole('button', { name: '自启动管理' })).toBeNull();
+
+    await user.click(view.getByRole('button', { name: '开启实时通知 / 灵动岛' }));
+    await user.click(view.getByRole('button', { name: '忽略电池优化' }));
+    expect(calls).toEqual(['promoted', 'battery']);
+
+    promoted = true;
+    act(() => {
+        window.dispatchEvent(new Event('focus'));
+    });
+    expect(container.textContent).toContain('已开启');
+    expect(view.getByRole('button', { name: '实时通知 / 灵动岛设置' })).toBeTruthy();
+    expect(container.textContent).not.toContain('超级岛');
+});

@@ -587,9 +587,9 @@ class AiGenerationForegroundService : Service() {
           outcome != OUTCOME_CANCELLED &&
           !AndroidAppPresence.isForegroundInteractive()
       ) {
+        AndroidAiGenerationNotifier.ensureNotificationChannels(context)
         val success = outcome == OUTCOME_SUCCEEDED
         if (supportsLiveUpdates()) {
-          AndroidAiGenerationNotifier.ensureNotificationChannels(context)
           runCatching {
             nm.notify(
               NOTIFICATION_ID,
@@ -933,15 +933,14 @@ class AiGenerationForegroundService : Service() {
       } else {
         val pointColor = 0xFFECB7FF.toInt()
         val segmentColor = 0xFF86F7FA.toInt()
-        val progressStyle =
-          ProgressStyle()
-            .setProgressTrackerIcon(
-              IconCompat.createWithResource(context, R.mipmap.ic_launcher_foreground),
-            )
+        val progressStyle = ProgressStyle()
         if (hasDeterminateProgress) {
           val max = task.totalSteps.coerceAtLeast(1)
           val current = task.step.coerceIn(0, max)
           progressStyle
+            .setProgressTrackerIcon(
+              IconCompat.createWithResource(context, R.mipmap.ic_launcher_monochrome),
+            )
             .setProgressIndeterminate(false)
             .setProgressSegments(listOf(ProgressStyle.Segment(max).setColor(segmentColor)))
             .setProgressPoints(listOf(ProgressStyle.Point(max).setColor(pointColor)))
@@ -1029,7 +1028,7 @@ class AiGenerationForegroundService : Service() {
         builder.setStyle(
           ProgressStyle()
             .setProgressTrackerIcon(
-              IconCompat.createWithResource(context, R.mipmap.ic_launcher_foreground),
+              IconCompat.createWithResource(context, R.mipmap.ic_launcher_monochrome),
             )
             .setProgressSegments(listOf(ProgressStyle.Segment(100).setColor(segmentColor)))
             .setProgress(100),
@@ -1047,7 +1046,7 @@ class AiGenerationForegroundService : Service() {
       title: String?,
     ): Notification {
       val isHyperOs = HyperOsDetector.isHyperOsIslandDevice(context)
-      return NotificationCompat.Builder(context, AndroidAiGenerationNotifier.LIVE_UPDATE_CHANNEL_ID)
+      return NotificationCompat.Builder(context, AndroidAiGenerationNotifier.COMPLETION_CHANNEL_ID)
         .setSmallIcon(if (isHyperOs) R.mipmap.ic_launcher else R.mipmap.ic_launcher_monochrome)
         .setContentTitle(buildDoneTitle(context, success, kind, title))
         .setContentText(buildDoneBody(context, success, statusCode))
@@ -1055,6 +1054,7 @@ class AiGenerationForegroundService : Service() {
           if (success) NotificationCompat.CATEGORY_STATUS else NotificationCompat.CATEGORY_ERROR,
         )
         .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+        .setOnlyAlertOnce(true)
         .setAutoCancel(true)
         .setOngoing(false)
         .setContentIntent(AndroidAiGenerationNotifier.buildLaunchIntent(context))

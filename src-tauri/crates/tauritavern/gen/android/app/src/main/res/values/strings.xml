@@ -5,6 +5,8 @@
     <string name="notification_channel_ai_generation_description">Keeps AI generation alive in background</string>
     <string name="notification_channel_ai_live_updates_name">AI Live Updates</string>
     <string name="notification_channel_ai_live_updates_description">Live updates for AI generation</string>
+    <string name="notification_channel_ai_completion_name">AI Completion</string>
+    <string name="notification_channel_ai_completion_description">Alerts when background AI generation finishes or fails</string>
 
     <string name="notification_ai_keepalive_title">Generating AI reply</string>
     <string name="notification_ai_keepalive_body">TauriTavern will keep running in background</string>
